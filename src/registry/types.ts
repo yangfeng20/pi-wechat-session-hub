@@ -46,11 +46,23 @@ export interface RouteRecord {
   updatedAt: string;
 }
 
+/**
+ * Hub 智能路由的持久状态。
+ */
+export interface RouterStateRecord {
+  mode: "direct" | "smart";
+  routerSessionId?: string;
+  defaultTargetSessionId?: string;
+  directSessionId?: string;
+  updatedAt: string;
+}
+
 export interface RegistrySnapshot {
   gateway: GatewayStatusRecord | null;
   instances: Record<string, WorkerInstanceRecord>;
   routes: Record<string, RouteRecord>;
   sessions: Record<string, SessionIndexRecord>;
+  router: RouterStateRecord;
 }
 
 export interface ManagerEventRecord {

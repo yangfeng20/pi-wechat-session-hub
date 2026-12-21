@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { stat } from "node:fs/promises";
 import { BackgroundPiWorker } from "./background-pi-worker.ts";
 import type { PiCliInvocation } from "./pi-cli.ts";
+import type { WorkerModel } from "./worker-model.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type {
   SessionIndexRecord,
@@ -269,6 +270,61 @@ export class BackgroundWorkerManager {
         throw error;
       }
     });
+  }
+
+  /**
+   * 读取指定后台 session 的当前模型与可用模型。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID, 用于防止路由到同 session 的其他 runtime。
+   * @returns 当前模型与可用模型列表。
+   * @throws {BackgroundWorkerManagerError} 目标 worker 不存在或 session 不匹配时抛出。
+   */
+  async inspectModels(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<{ current?: WorkerModel; available: WorkerModel[] }> {
+    return this.resolveModelWorker(sessionId, instanceId).inspectModels();
+  }
+
+  /**
+   * 切换指定后台 session 的模型并回读核实实际模型。
+   *
+   * @param sessionId Pi session ID。
+   * @param model 目标模型。
+   * @param instanceId 可选的目标实例 ID, 用于防止路由到同 session 的其他 runtime。
+   * @returns 回读核实后的实际模型。
+   * @throws {BackgroundWorkerManagerError} 目标 worker 不存在或 session 不匹配时抛出。
+   */
+  async setSessionModel(
+    sessionId: string,
+    model: WorkerModel,
+    instanceId?: string,
+  ): Promise<WorkerModel> {
+    return this.resolveModelWorker(sessionId, instanceId).setModel(model);
+  }
+
+  /**
+   * 按 sessionId 与可选 instanceId 校验目标 worker 属于当前 manager。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 校验通过的后台 worker。
+   * @throws {BackgroundWorkerManagerError} 目标不匹配时抛出。
+   */
+  private resolveModelWorker(sessionId: string, instanceId?: string): BackgroundPiWorker {
+    const worker = this.workers.get(sessionId);
+    if (
+      !worker ||
+      worker.info.sessionId !== sessionId ||
+      (instanceId !== undefined && worker.info.instanceId !== instanceId)
+    ) {
+      throw new BackgroundWorkerManagerError(
+        "worker_not_found",
+        `session ${sessionId} 没有可用于模型操作的后台 worker。`,
+      );
+    }
+    return worker;
   }
 
   /**

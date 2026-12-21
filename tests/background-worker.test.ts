@@ -11,7 +11,35 @@ import {
   BackgroundWorkerManager,
   BackgroundWorkerManagerError,
 } from "../src/runtime/background-worker-manager.ts";
+import { GatewayWorkerManager } from "../src/runtime/gateway-worker-manager.ts";
 import type { PiCliInvocation } from "../src/runtime/pi-cli.ts";
+
+/**
+ * 内联 fake RPC 进程, 只实现模型命令与会话元数据, 不调用真实模型。
+ */
+const MODEL_RPC_SCRIPT = [
+  'let buffer = "";',
+  'let current = { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet" };',
+  'function send(record) { process.stdout.write(JSON.stringify(record) + String.fromCharCode(10)); }',
+  'function handle(command) {',
+  '  if (command.type === "get_state") { send({ type: "response", id: command.id, command: command.type, success: true, data: { sessionId: "fake-model-session", sessionFile: "C:/fake-model-session.jsonl", model: current } }); return; }',
+  '  if (command.type === "get_available_models") { send({ type: "response", id: command.id, command: command.type, success: true, data: { models: [current, { provider: "openrouter", id: "openai/gpt-4o", name: "GPT-4o" }] } }); return; }',
+  '  if (command.type === "set_model") { current = { provider: command.provider, id: command.modelId, name: "switched" }; send({ type: "response", id: command.id, command: command.type, success: true, data: current }); return; }',
+  '  send({ type: "response", id: command.id, command: command.type, success: false, error: "unknown" });',
+  '}',
+  'process.stdin.setEncoding("utf8");',
+  'process.stdin.on("data", function (chunk) {',
+  '  buffer += chunk;',
+  '  let index = buffer.indexOf(String.fromCharCode(10));',
+  '  while (index >= 0) {',
+  '    const line = buffer.slice(0, index);',
+  '    buffer = buffer.slice(index + 1);',
+  '    if (line) { void handle(JSON.parse(line)); }',
+  '    index = buffer.indexOf(String.fromCharCode(10));',
+  '  }',
+  '});',
+  'process.stdin.on("end", function () { process.exit(0); });',
+].join(String.fromCharCode(10));
 
 /**
  * 创建 Pi CLI 调用描述, 指向当前 matrix 安装的 npm 包版本。
@@ -69,6 +97,13 @@ test("后台 worker 创建、复用和停止原生 session, 空 session 不伪�
       PI_CODING_AGENT_DIR: agentDirectory,
       PI_OFFLINE: "1",
       PI_SKIP_VERSION_CHECK: "1",
+      PI_PACKAGE_DIR: undefined,
+      PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT: undefined,
+      PI_CODING_AGENT: undefined,
+      PI_MODEL: undefined,
+      PI_PROVIDER: undefined,
+      PI_SESSION_FILE: undefined,
+      PI_SESSION_ID: undefined,
     },
     disableDiscoveredResources: true,
   });
@@ -98,6 +133,81 @@ test("后台 worker 创建、复用和停止原生 session, 空 session 不伪�
     if (sessionId) {
       await workerManager.stop(sessionId).catch(() => undefined);
     }
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("后台路由按指定 session 检查模型、切换并回读, 拒绝其他 session", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-model-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  const configPath = join(temporaryDirectory, "manager.json");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  await mkdir(projectPath, { recursive: true });
+
+  const configurationStore = new ConfigurationStore(configPath);
+  await configurationStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+  }));
+  const projectService = new ProjectService(configurationStore);
+  await projectService.add("demo", "模型测试项目", projectPath);
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const invocation: PiCliInvocation = {
+    command: process.execPath,
+    args: ["-e", MODEL_RPC_SCRIPT, "--"],
+  };
+  const backgroundManager = new BackgroundWorkerManager({
+    projectService,
+    registry,
+    invocation,
+  });
+  const gatewayWorkerManager = new GatewayWorkerManager(
+    backgroundManager,
+    {} as never,
+    registry,
+  );
+
+  try {
+    const created = await backgroundManager.startNew("demo");
+    const sessionId = created.sessionId;
+    const inspected = await gatewayWorkerManager.inspectModels!(sessionId);
+    assert.deepEqual(inspected.current, {
+      provider: "anthropic",
+      id: "claude-sonnet-4",
+      name: "Sonnet",
+    });
+    assert.deepEqual(inspected.available[1], {
+      provider: "openrouter",
+      id: "openai/gpt-4o",
+      name: "GPT-4o",
+    });
+
+    const switched = await gatewayWorkerManager.setSessionModel!(sessionId, {
+      provider: "openrouter",
+      id: "openai/gpt-4o",
+      name: "GPT-4o",
+    });
+    assert.equal(switched.provider, "openrouter");
+    assert.equal(switched.id, "openai/gpt-4o");
+    const after = await backgroundManager.inspectModels(sessionId);
+    assert.equal(after.current?.provider, "openrouter");
+    assert.equal(after.current?.id, "openai/gpt-4o");
+
+    await assert.rejects(
+      gatewayWorkerManager.inspectModels!("other-session"),
+      (error: unknown) =>
+        error instanceof BackgroundWorkerManagerError && error.code === "worker_not_found",
+    );
+    await assert.rejects(
+      backgroundManager.setSessionModel("other-session", { provider: "x", id: "y" }, created.sessionId),
+      (error: unknown) =>
+        error instanceof BackgroundWorkerManagerError && error.code === "worker_not_found",
+    );
+  } finally {
+    await backgroundManager.stopAll();
     await lease.release();
     await rm(temporaryDirectory, { recursive: true, force: true });
   }

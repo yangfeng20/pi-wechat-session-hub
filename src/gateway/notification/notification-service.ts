@@ -82,6 +82,7 @@ export interface BackloggedNotification {
   title?: string;
   text: string;
   source?: string;
+  interactive?: boolean;
   enqueuedAt: string;
 }
 
@@ -167,6 +168,7 @@ export class NotificationService {
           ...(typeof candidate.title === "string" ? { title: candidate.title } : {}),
           text: candidate.text,
           ...(typeof candidate.source === "string" ? { source: candidate.source } : {}),
+          ...(typeof candidate.interactive === "boolean" ? { interactive: candidate.interactive } : {}),
           enqueuedAt: candidate.enqueuedAt,
         });
       }
@@ -212,16 +214,40 @@ export class NotificationService {
    * @returns 发送结果; 不可送达时按 overflowPolicy 积压或丢弃。
    */
   async notify(options: { title?: string; text: string; source?: string }): Promise<NotificationSendResult> {
-    const body = composeNotificationBody(options);
+    return this.notifyInternal(options, false);
+  }
+
+  /**
+   * 发送一条允许用户回复的交互通知。
+   *
+   * @param options 标题、正文与调用方标识。
+   * @returns 发送结果。
+   */
+  async notifyInteractive(options: { title?: string; text: string; source?: string }): Promise<NotificationSendResult> {
+    return this.notifyInternal(options, true);
+  }
+
+  /**
+   * 执行通知发送并按配置处理过期 token。
+   *
+   * @param options 通知内容。
+   * @param interactive 是否保留用户回复语义。
+   * @returns 发送结果。
+   */
+  private async notifyInternal(
+    options: { title?: string; text: string; source?: string },
+    interactive: boolean,
+  ): Promise<NotificationSendResult> {
+    const body = composeNotificationBody(options, interactive);
     if (!isNotificationTextValid(body)) {
       return { kind: "failed", code: "notify_text_invalid" };
     }
     const record = await this.loadTokenRecord();
     if (!record) {
-      return this.handleUnavailable(options);
+      return this.handleUnavailable(options, interactive);
     }
     if (!isTokenFresh(record.receivedAt)) {
-      return this.handleStale(options);
+      return this.handleStale(options, interactive);
     }
     try {
       return await this.deliver(record, body);
@@ -344,9 +370,9 @@ export class NotificationService {
       }
       const summaryMode = this.backlog.length > MAX_BACKLOG_REPLAY_COUNT;
       const batch = this.backlog.slice(0, MAX_BACKLOG_REPLAY_COUNT);
-      const body = summaryMode
+        const body = summaryMode
         ? composeBacklogSummary(batch, this.backlog.length)
-        : batch.map((item) => composeNotificationBody(item)).join("\n\n---\n\n");
+        : batch.map((item) => composeNotificationBody(item, item.interactive ?? false)).join("\n\n---\n\n");
       try {
         await this.deliver(record, body);
       } catch {
@@ -385,8 +411,11 @@ export class NotificationService {
    * @param options 原始通知选项。
    * @returns 按策略积压或丢弃的结果。
    */
-  private handleUnavailable(options: { title?: string; text: string; source?: string }): Promise<NotificationSendResult> {
-    return this.enqueueOrDrop(options, { kind: "dropped", code: "notify_no_context" });
+  private handleUnavailable(
+    options: { title?: string; text: string; source?: string },
+    interactive: boolean,
+  ): Promise<NotificationSendResult> {
+    return this.enqueueOrDrop(options, interactive, { kind: "dropped", code: "notify_no_context" });
   }
 
   /**
@@ -395,8 +424,11 @@ export class NotificationService {
    * @param options 原始通知选项。
    * @returns 按策略积压或丢弃的结果。
    */
-  private handleStale(options: { title?: string; text: string; source?: string }): Promise<NotificationSendResult> {
-    return this.enqueueOrDrop(options, { kind: "dropped", code: "notify_stale" });
+  private handleStale(
+    options: { title?: string; text: string; source?: string },
+    interactive: boolean,
+  ): Promise<NotificationSendResult> {
+    return this.enqueueOrDrop(options, interactive, { kind: "dropped", code: "notify_stale" });
   }
 
   /**
@@ -408,13 +440,14 @@ export class NotificationService {
    */
   private async enqueueOrDrop(
     options: { title?: string; text: string; source?: string },
+    interactive: boolean,
     droppedResult: NotificationSendResult,
   ): Promise<NotificationSendResult> {
     const { config } = await this.configStore.load();
     if (config.notification.overflowPolicy !== "queue") {
       return droppedResult;
     }
-    this.backlog.push({ ...options, enqueuedAt: new Date().toISOString() });
+    this.backlog.push({ ...options, ...(interactive ? { interactive: true } : {}), enqueuedAt: new Date().toISOString() });
     if (this.backlog.length > MAX_BACKLOG_ITEMS) {
       this.backlog = this.backlog.slice(-MAX_BACKLOG_ITEMS);
     }
@@ -459,7 +492,10 @@ export class NotificationService {
  * @param options 通知选项。
  * @returns 多行 markdown 正文。
  */
-function composeNotificationBody(options: { title?: string; text: string; source?: string }): string {
+function composeNotificationBody(
+  options: { title?: string; text: string; source?: string },
+  interactive = false,
+): string {
   const header = options.title
     ? `🔔 **${options.title}**${options.source ? ` (${options.source})` : ""}`
     : "🔔 **系统通知**";
@@ -467,8 +503,7 @@ function composeNotificationBody(options: { title?: string; text: string; source
     header,
     "",
     options.text,
-    "",
-    "〔系统通知, 与会话无关, 请勿直接回复〕",
+    ...(interactive ? [] : ["", "〔系统通知, 与会话无关, 请勿直接回复〕"]),
   ].join("\n");
 }
 

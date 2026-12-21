@@ -65,7 +65,7 @@ export async function runGatewayDaemon(): Promise<void> {
     onControlReady: async (lease, gatewayRegistry) => {
       registry = gatewayRegistry;
       controlServer = new GatewayControlServer(managerDirectory, lease, {
-        handleAction: async (action, operationId) => handleControlAction(action, operationId),
+        handleAction: async (action, operationId, payload) => handleControlAction(action, operationId, payload),
         afterActionResponse: async (action, operationId) => {
           if (action === "stop" && serviceState === "offline") {
             const currentControlServer = controlServer;
@@ -112,7 +112,17 @@ export async function runGatewayDaemon(): Promise<void> {
   async function handleControlAction(
     action: GatewayControlAction,
     operationId?: string,
+    payload?: Record<string, unknown>,
   ): Promise<unknown> {
+    if (action === "extension") {
+      if (!runtime || serviceState !== "online") {
+        throw new GatewayControlError("request_failed", "后台 Gateway 当前未就绪, 无法执行 extension 请求。");
+      }
+      if (!payload) {
+        throw new GatewayControlError("protocol_error", "extension 请求缺少 payload。");
+      }
+      return runtime.handleExtensionRequest(payload);
+    }
     if (action === "stop") {
       if (restartOperationId || serviceState === "stopping") {
         throw new GatewayControlError("request_failed", "后台 Gateway 正在执行其他生命周期操作, 请稍后重试。");

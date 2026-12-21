@@ -2,6 +2,14 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { PiCliInvocation } from "./pi-cli.ts";
 import { PiRpcClient, PiRpcError } from "./pi-rpc-client.ts";
+import {
+  classifyModelError,
+  modelsEqual,
+  modelErrorFromText,
+  toWorkerModel,
+  WorkerModelError,
+  type WorkerModel,
+} from "./worker-model.ts";
 import type { WorkerState } from "../registry/types.ts";
 
 export interface BackgroundPiWorkerOptions {
@@ -187,12 +195,16 @@ export class BackgroundPiWorker extends EventEmitter {
     this.setState("running");
     let accepted = false;
     let settled = false;
+    let assistantModelError: WorkerModelError | undefined;
     const abortController = new AbortController();
     const assistantMessages: string[] = [];
     const onMessageEnd = (event: Record<string, unknown>): void => {
       const agentMessage = asRecord(event.message);
       if (agentMessage?.role !== "assistant") {
         return;
+      }
+      if (agentMessage.stopReason === "error") {
+        assistantModelError = modelErrorFromText(agentMessage.errorMessage);
       }
       const text = extractAssistantText(agentMessage.content);
       if (text) {
@@ -218,6 +230,9 @@ export class BackgroundPiWorker extends EventEmitter {
       accepted = true;
       await settledPromise;
       settled = true;
+      if (assistantModelError) {
+        throw assistantModelError;
+      }
       const finalText = assistantMessages.at(-1);
       if (!finalText) {
         throw new PiRpcError("Pi session 已结束本轮, 但没有可返回的 assistant 文本。");
@@ -226,12 +241,106 @@ export class BackgroundPiWorker extends EventEmitter {
     } catch (error) {
       abortController.abort();
       await settledPromise.catch(() => undefined);
+      if (assistantModelError) {
+        throw assistantModelError;
+      }
+      if (
+        error instanceof PiRpcError &&
+        classifyModelError(error.message) === "model_timeout"
+      ) {
+        throw new WorkerModelError("model_timeout");
+      }
       throw error;
     } finally {
       this.client.off("message_end", onMessageEnd);
       if ((settled || !accepted) && this.state !== "stale") {
         this.setState("idle");
       }
+    }
+  }
+
+  /**
+   * 读取当前模型和可用模型列表, 不向 session 注入任何 user message。
+   *
+   * @returns 当前模型与可用模型列表; 当前模型未知时省略 current。
+   * @throws {BackgroundWorkerBusyError} worker 正在执行 turn 时抛出。
+   * @throws {WorkerModelError} Pi 返回可识别的模型错误时抛出脱敏错误。
+   */
+  async inspectModels(): Promise<{ current?: WorkerModel; available: WorkerModel[] }> {
+    this.assertModelControlIdle();
+    const state = await this.requestModelData({ type: "get_state" });
+    const catalogue = await this.requestModelData({ type: "get_available_models" });
+    const current = toWorkerModel(state.model);
+    const available = Array.isArray(catalogue.models)
+      ? catalogue.models
+          .map((entry: unknown) => toWorkerModel(entry))
+          .filter((entry: WorkerModel | undefined): entry is WorkerModel => entry !== undefined)
+      : [];
+    return { ...(current ? { current } : {}), available };
+  }
+
+  /**
+   * 通过 Pi RPC 切换模型, 并在切换后回读 get_state 核实实际模型。
+   *
+   * @param model 目标模型, provider 与 id 原样下发。
+   * @returns 回读核实后的实际模型。
+   * @throws {BackgroundWorkerBusyError} worker 正在执行 turn 时抛出。
+   * @throws {WorkerModelError} 模型不存在、无权限、限流、超时或回读不一致时抛出脱敏错误。
+   */
+  async setModel(model: WorkerModel): Promise<WorkerModel> {
+    this.assertModelControlIdle();
+    await this.requestModelData({
+      type: "set_model",
+      provider: model.provider,
+      modelId: model.id,
+    });
+    const after = await this.requestModelData({ type: "get_state" });
+    const verified = toWorkerModel(after.model);
+    if (!verified || !modelsEqual(verified, model)) {
+      throw new WorkerModelError("model_verification_failed");
+    }
+    return verified;
+  }
+
+  /**
+   * 在模型读取或切换前拒绝忙碌或失效的 worker。
+   *
+   * @returns 空闲时正常结束。
+   * @throws {BackgroundWorkerBusyError} 正在执行 turn 时抛出。
+   * @throws {PiRpcError} worker 已停止或正在停止时抛出。
+   */
+  private assertModelControlIdle(): void {
+    if (this.currentState === "running") {
+      throw new BackgroundWorkerBusyError(
+        "后台 Pi session 正在执行; 拒绝在 turn 中读取或切换模型。",
+      );
+    }
+    if (this.currentState !== "idle") {
+      throw new PiRpcError("后台 Pi session 不可用; 拒绝模型操作。");
+    }
+  }
+
+  /**
+   * 发送模型控制 RPC 并将可识别的 Pi 错误转成脱敏错误。
+   *
+   * @param command RPC 命令。
+   * @returns data 对象; 非对象时返回空对象。
+   * @throws {WorkerModelError} Pi 错误文本可识别时抛出脱敏错误。
+   */
+  private async requestModelData(
+    command: Record<string, unknown> & { type: string },
+  ): Promise<Record<string, unknown>> {
+    try {
+      const response = await this.client.request(command);
+      return asRecord(response.data) ?? {};
+    } catch (error) {
+      if (error instanceof PiRpcError) {
+        const code = classifyModelError(error.message);
+        if (code) {
+          throw new WorkerModelError(code);
+        }
+      }
+      throw error;
     }
   }
 

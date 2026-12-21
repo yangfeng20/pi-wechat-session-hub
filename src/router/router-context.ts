@@ -1,0 +1,145 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { RouterEnvelopeContext } from "./intent-router.ts";
+import type { RouterContextState } from "./router-turn-store.ts";
+
+/** 路由轮次上下文消息的结构化类型。 */
+export interface RouterContextMessage {
+  role?: string;
+  content?: unknown;
+  [key: string]: unknown;
+}
+
+/** 上下文注入的可配参数。 */
+export interface RouterContextOptions {
+  recentTurns: number;
+  maxHistoryTokens: number;
+}
+
+/** 路由轮次标记, 与 buildRouterTurnEnvelope 首行一致。 */
+export const ROUTER_TURN_MARKER = "[HUB_ROUTING_TURN:";
+
+/**
+ * 提取消息的纯文本, 兼容字符串和分块 content。
+ *
+ * @param message 消息。
+ * @returns 文本。
+ */
+function messageText(message: RouterContextMessage): string {
+  if (typeof message.content === "string") {
+    return message.content;
+  }
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((block) => {
+        if (typeof block === "string") {
+          return block;
+        }
+        if (isRecord(block) && typeof block.text === "string") {
+          return block.text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+/** 严格解析信封首行, 不接受正文中引用的路由标记. */
+export function parseRouterTurnId(prompt: string): string | undefined {
+  return /^\[HUB_ROUTING_TURN:([A-Za-z0-9_-]{1,128})\](?:\r?\n|$)/u.exec(prompt)?.[1];
+}
+
+/** 仅允许最后一条用户消息开启受控轮次, 不向历史信封回溯. */
+export function findRouterTurnIndex(messages: RouterContextMessage[], turnId?: string): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role === "user") {
+      const id = parseRouterTurnId(messageText(message));
+      return id && (!turnId || id === turnId) ? index : -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 构造有界结构化上下文注入文本, 不含业务原文、工具大结果或回复。
+ *
+ * @param state 持久化路由上下文状态。
+ * @param options 有界参数。
+ * @returns 注入文本。
+ */
+export function buildRouterContextText(
+  state: RouterEnvelopeContext,
+  options: RouterContextOptions,
+): string {
+  const summaries = state.summaries.slice(-Math.max(0, options.recentTurns));
+  const lines = [
+    "## Hub 路由上下文(结构化摘要, 无原文)",
+    `默认工作目标: ${state.defaultTarget ?? "未设置"}`,
+  ];
+  if (state.clarification) {
+    lines.push(`未完成澄清: ${state.clarification.question}`);
+    lines.push(`候选: ${state.clarification.candidates.join("、") || "无"}`);
+  }
+  if (summaries.length > 0) {
+    lines.push("最近路由轮次:");
+    for (const entry of summaries) {
+      lines.push(`- ${entry.status}${entry.target ? ` -> ${entry.target}` : ""}`);
+    }
+  }
+  // 保守按 UTF-8 字节数限制摘要, 包括澄清问题和候选标签.
+  const budget = Math.max(0, options.maxHistoryTokens);
+  const bytes = Buffer.from(lines.join("\n"));
+  if (bytes.length <= budget) return bytes.toString();
+  return bytes.subarray(0, budget).toString().replace(/\uFFFD$/u, "");
+}
+
+/**
+ * 将全文裁到当前信封并注入有界摘要, 不修改原 transcript。
+ *
+ * 非路由轮次原样返回, 历史消息被丢弃但当前轮的工具调用链完整保留。
+ *
+ * @param messages 原始上下文消息。
+ * @param state 持久化路由上下文状态。
+ * @param options 有界参数。
+ * @returns 裁剪后的消息列表; 非路由轮次返回原数组。
+ */
+export function buildRouterContextMessages<T extends RouterContextMessage>(
+  messages: T[],
+  state: RouterContextState,
+  options: RouterContextOptions,
+): T[] | undefined {
+  const start = findRouterTurnIndex(messages);
+  if (start < 0) {
+    return undefined;
+  }
+  const injected = {
+    role: "user",
+    content: buildRouterContextText(state, options),
+  } as T;
+  return [injected, ...messages.slice(start)];
+}
+
+/**
+ * 在微信路由轮次注册 context 钩子。
+ *
+ * 只在路由会话且存在受控轮次标记时裁剪, 不递归摘要, 不改变非路由轮次。
+ *
+ * @param pi Pi extension API。
+ * @returns 无返回值。
+ */
+export function registerRouterContext(pi: ExtensionAPI, activeTurn: () => string | undefined): void {
+  if (typeof pi.on !== "function") return;
+  pi.on("context", (event) => {
+    const id = activeTurn();
+    if (!id) return;
+    const start = findRouterTurnIndex(event.messages as unknown as RouterContextMessage[], id);
+    // Hub 已在信封中放入有界摘要, 不重复注入或读取历史会话.
+    return { messages: start < 0 ? [] : event.messages.slice(start) };
+  });
+}
+
+/** 判断值是否为记录。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

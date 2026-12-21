@@ -14,6 +14,8 @@ import { BackgroundWorkerManager } from "../src/runtime/background-worker-manage
 import type { GatewayWorkerService } from "../src/runtime/gateway-worker-manager.ts";
 import { DurableMessageQueue } from "../src/gateway/durable-message-queue.ts";
 import type { IlinkReplyContext } from "../src/gateway/channel-types.ts";
+import { ReviewService } from "../src/review/service.ts";
+import { ReviewStore } from "../src/review/store.ts";
 import {
   GatewayAuthorizationError,
   GatewayCommandRouter,
@@ -1554,6 +1556,127 @@ test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误
     assert.match(lastText, /2026-11-16 00:00:00 \+0800 CST/);
     assert.doesNotMatch(lastText, /尚未产生回复/);
     assert.ok(idleSession.publicIndex);
+  } finally {
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核或误批下一单", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-review-router-"));
+  const lease = await GatewayLease.acquire(temporaryDirectory);
+  const registry = new ManagerRegistry(temporaryDirectory, lease);
+  const queue = new DurableMessageQueue(temporaryDirectory, lease);
+  const configStore = new ConfigurationStore(join(temporaryDirectory, "manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    wechat: { ...config.wechat, authorizedUserId: "wx-reviewer" },
+  }));
+  const sessionId = "biz-session";
+  const instanceId = "i-biz";
+  await registry.upsertSession({
+    sessionId,
+    publicIndex: 1,
+    sessionFile: `${sessionId}.jsonl`,
+    cwd: "D:/demo",
+    projectAlias: "demo",
+    name: "业务会话",
+    mode: "background",
+    state: "active",
+    lastActivityAt: "2026-12-18T00:00:00.000Z",
+  });
+  await registry.upsertInstance({
+    instanceId,
+    pid: 1,
+    processBirthId: "birth-1",
+    sessionId,
+    sessionFile: `${sessionId}.jsonl`,
+    cwd: "D:/demo",
+    projectAlias: "demo",
+    mode: "background",
+    state: "idle",
+    heartbeatAt: "2026-12-18T00:00:00.000Z",
+  });
+  await registry.setRoute("wx-reviewer", { sessionId, workerInstanceId: instanceId, generation: 1, updatedAt: "2026-12-18T00:00:00.000Z" });
+
+  const prompts: string[] = [];
+  const workerManager = {
+    resume: async () => undefined,
+    prompt: async (_sessionId: string, message: string) => {
+      prompts.push(message);
+      return `已处理: ${message}`;
+    },
+  } as unknown as GatewayWorkerService;
+  const reviewStore = new ReviewStore(temporaryDirectory, lease);
+  const notifications = { notifyInteractive: async () => ({ kind: "sent" }) } as never;
+  const reviewService = new ReviewService(reviewStore, notifications, workerManager);
+  const replies: Array<{ messageId: string; text: string }> = [];
+  const router = new GatewayCommandRouter({
+    configStore,
+    projectService: new ProjectService(configStore),
+    workerManager,
+    registry,
+    queue,
+    lease,
+    reviewService,
+    replySink: async (_routeId, messageId, text) => {
+      replies.push({ messageId, text });
+    },
+  });
+
+  try {
+    const first = await reviewService.request({
+      title: "发布计划",
+      category: "release-plan",
+      content: "v1",
+      sourceSessionId: sessionId,
+      continuation: { onApprovePrompt: "执行发布" },
+    });
+    const approve = { messageId: "rv-approve-1", senderId: "wx-reviewer", text: "通过" };
+    const accepted = await router.receive(approve);
+    assert.equal(accepted.state, "completed");
+    const replay = await router.receive(approve);
+    assert.equal(replay.duplicate, true);
+    assert.equal(prompts.length, 1, "同一 messageId 重放不应二次续接");
+    assert.equal((await reviewStore.read()).records[first.reviewId].status, "completed");
+
+    // 新待审核单存在时重放旧"通过", 不得误批下一单。
+    const second = await reviewService.request({
+      title: "日报",
+      category: "work-report",
+      content: "v1",
+      sourceSessionId: sessionId,
+      continuation: { onApprovePrompt: "发送日报" },
+    });
+    await router.receive(approve);
+    assert.equal((await reviewStore.read()).records[second.reviewId].status, "pending");
+    assert.equal(prompts.length, 1);
+
+    const businessInputs = ["通过日志排查模型报错", "修改代码并运行测试", "补充模型选择说明", "取消本地定时器"];
+    for (const [i, text] of businessInputs.entries()) {
+      await router.receive({ messageId: "rv-ordinary-" + i, senderId: "wx-reviewer", text });
+      assert.equal(prompts.at(-1), text);
+      assert.equal((await reviewStore.read()).records[second.reviewId].status, "pending");
+    }
+
+    // 多条待审核且未明确序号时, 不猜测、不交业务。
+    const third = await reviewService.request({
+      title: "发布计划",
+      category: "release-plan",
+      content: "v2",
+      sourceSessionId: sessionId,
+      continuation: { onApprovePrompt: "执行发布" },
+    });
+    const ambiguous = await router.receive({ messageId: "rv-ambiguous", senderId: "wx-reviewer", text: "通过" });
+    assert.equal(ambiguous.state, "completed");
+    assert.match(replies.at(-1)?.text ?? "", /请补充标题或序号/u);
+    assert.equal((await reviewStore.read()).records[third.reviewId].status, "pending");
+    assert.equal(prompts.length, 1 + businessInputs.length);
+
+    // 非审核业务文本原文投递, 不被审核逻辑截断或改写。
+    const business = "请帮我检查一下短链服务的状态, 谢谢";
+    await router.receive({ messageId: "rv-business", senderId: "wx-reviewer", text: business });
+    assert.equal(prompts.at(-1), business);
   } finally {
     await lease.release();
     await rm(temporaryDirectory, { recursive: true, force: true });

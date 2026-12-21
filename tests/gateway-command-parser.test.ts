@@ -104,3 +104,24 @@ test("/renew 无参数直接续命, 带参数时报错", () => {
   assert.deepEqual(parseGatewayCommand("/renew"), { kind: "renew" });
   assert.throws(() => parseGatewayCommand("/renew extra"), GatewayCommandParseError);
 });
+
+test("解析智能路由模式命令", () => {
+  assert.deepEqual(parseGatewayCommand("/router on"), { kind: "router", action: "on" });
+  assert.deepEqual(parseGatewayCommand("/router off"), { kind: "router", action: "off" });
+  assert.deepEqual(parseGatewayCommand("/router status"), { kind: "router", action: "status" });
+  assert.throws(() => parseGatewayCommand("/router maybe"), GatewayCommandParseError);
+});
+
+test("解析 /router model 子命令并保留完整 provider/id", () => {
+  assert.deepEqual(parseGatewayCommand("/router model list"), { kind: "routerModel", action: "list" });
+  assert.deepEqual(parseGatewayCommand("/router model status"), { kind: "routerModel", action: "status" });
+  assert.deepEqual(parseGatewayCommand("/router model default"), { kind: "routerModel", action: "default" });
+  assert.deepEqual(parseGatewayCommand("/router model previous"), { kind: "routerModel", action: "previous" });
+  assert.deepEqual(parseGatewayCommand("/router model 2"), { kind: "routerModel", action: "index", index: 2 });
+  assert.deepEqual(parseGatewayCommand("/router model openrouter/deepseek-chat"), {
+    kind: "routerModel",
+    action: "select",
+    query: "openrouter/deepseek-chat",
+  });
+  assert.throws(() => parseGatewayCommand("/router model 能换成混元吗"), GatewayCommandParseError);
+});

@@ -16,6 +16,12 @@ import { isProcessAlive } from "../system/process-liveness.ts";
 import type { UiWorkerLaunchRecord, UiWorkerRegistration } from "../gateway/ui-worker-types.ts";
 import type { PiCliInvocation } from "./pi-cli.ts";
 import type { BackgroundWorkerManager } from "./background-worker-manager.ts";
+import {
+  modelsEqual,
+  toWorkerModel,
+  WorkerModelError,
+  type WorkerModel,
+} from "./worker-model.ts";
 import { WindowsTerminalLaunchError, WindowsTerminalLauncher, probeWindowsTerminalCapability, type WindowsTerminalCapability } from "../gateway/windows-terminal-launcher.ts";
 
 export type UiWorkerManagerErrorCode =
@@ -233,6 +239,136 @@ export class UiWorkerManager {
         throw new UiWorkerManagerError("worker_not_found", "UI worker IPC 已断开; route 消息会保留供显式恢复。 ");
       }
       throw error;
+    }
+  }
+
+  /**
+   * 读取指定 UI session 的当前模型与可用模型, 不向 session 注入探针。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 当前模型与可用模型列表。
+   * @throws {UiWorkerManagerError} worker 不存在或响应无效时抛出。
+   * @throws {WorkerModelError} UI worker 报告脱敏模型错误时抛出。
+   */
+  async inspectModels(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<{ current?: WorkerModel; available: WorkerModel[] }> {
+    const connection = await this.resolveUiConnection(sessionId, instanceId);
+    let response: unknown;
+    try {
+      response = await connection.request("inspect_models", {});
+    } catch (error) {
+      this.translateModelIpcError(error, "查询模型");
+      throw error;
+    }
+    if (!isRecord(response)) {
+      throw new UiWorkerManagerError("registry_inconsistent", "UI worker 没有返回有效的模型信息。 ");
+    }
+    const current = toWorkerModel(response.current);
+    const available = Array.isArray(response.available)
+      ? response.available
+          .map((entry: unknown) => toWorkerModel(entry))
+          .filter((entry: WorkerModel | undefined): entry is WorkerModel => entry !== undefined)
+      : [];
+    return { ...(current ? { current } : {}), available };
+  }
+
+  /**
+   * 切换指定 UI session 的模型, 使用 UI worker 回读核实后的实际模型。
+   *
+   * @param sessionId Pi session ID。
+   * @param model 目标模型。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 回读核实后的实际模型。
+   * @throws {UiWorkerManagerError} worker 不存在或回读不一致时抛出。
+   * @throws {WorkerModelError} UI worker 报告脱敏模型错误时抛出。
+   */
+  async setSessionModel(
+    sessionId: string,
+    model: WorkerModel,
+    instanceId?: string,
+  ): Promise<WorkerModel> {
+    const connection = await this.resolveUiConnection(sessionId, instanceId);
+    let response: unknown;
+    try {
+      response = await connection.request("set_session_model", {
+        model: {
+          provider: model.provider,
+          id: model.id,
+          ...(model.name ? { name: model.name } : {}),
+        },
+      });
+    } catch (error) {
+      this.translateModelIpcError(error, "切换模型");
+      throw error;
+    }
+    const verified = toWorkerModel(response);
+    if (!verified || !modelsEqual(verified, model)) {
+      throw new UiWorkerManagerError(
+        "registry_inconsistent",
+        "UI worker 回读的模型与请求不一致, 未确认切换成功。 ",
+      );
+    }
+    return verified;
+  }
+
+  /**
+   * 按 sessionId 与可选 instanceId 查找当前已认证的 UI worker 连接。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 已认证的 UI IPC 连接。
+   * @throws {UiWorkerManagerError} 目标不匹配或未连接时抛出。
+   */
+  private async resolveUiConnection(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<UiWorkerIpcConnection> {
+    const snapshot = await this.options.registry.readSnapshot();
+    const instance = instanceId
+      ? snapshot.instances[instanceId]
+      : [...Object.values(snapshot.instances)].reverse().find((candidate) =>
+          candidate.sessionId === sessionId && candidate.mode === "ui" &&
+          candidate.state !== "stale" && candidate.state !== "stopping" &&
+          this.connections.has(candidate.instanceId),
+        );
+    if (
+      !instance ||
+      instance.sessionId !== sessionId ||
+      instance.mode !== "ui" ||
+      instance.state === "stale" ||
+      instance.state === "stopping"
+    ) {
+      throw new UiWorkerManagerError("worker_not_found", `session ${sessionId} 没有指定的活跃 UI worker。`);
+    }
+    const connection = this.connections.get(instance.instanceId);
+    if (!connection) {
+      throw new UiWorkerManagerError("worker_not_found", "UI worker 尚未连接到 Gateway; 不会改用 background writer。 ");
+    }
+    return connection;
+  }
+
+  /**
+   * 将 UI IPC 的模型请求错误转成稳定管理器错误, 脱敏模型错误原样透传。
+   *
+   * @param error IPC 错误。
+   * @param action 用于提示的操作名称。
+   * @returns 无返回值。
+   */
+  private translateModelIpcError(error: unknown, action: string): void {
+    if (error instanceof WorkerModelError) {
+      throw error;
+    }
+    if (error instanceof UiWorkerIpcError) {
+      if (error.code === "request_timeout") {
+        throw new UiWorkerManagerError("worker_busy", `UI Pi ${action}超时; 请等待当前 turn 结束后重试。 `);
+      }
+      if (error.code === "worker_busy") {
+        throw new UiWorkerManagerError("worker_busy", "UI Pi turn 正在运行; 拒绝在 turn 中读取或切换模型。 ");
+      }
+      throw new UiWorkerManagerError("worker_not_found", "UI worker IPC 已断开; 不会改用 background writer。 ");
     }
   }
 

@@ -3,6 +3,7 @@ import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import { BackgroundWorkerManager, BackgroundWorkerManagerError } from "./background-worker-manager.ts";
 import { UiWorkerManager } from "./ui-worker-manager.ts";
+import type { WorkerModel } from "./worker-model.ts";
 
 /**
  * Gateway router 所需的统一 Pi worker 生命周期接口。
@@ -13,6 +14,8 @@ export interface GatewayWorkerService {
   prompt(sessionId: string, message: string, instanceId?: string): Promise<string>;
   stop(sessionId: string, abortRunning?: boolean, instanceId?: string): Promise<void>;
   getAvailableOwner?(sessionId: string, preferredInstanceId?: string): Promise<WorkerInstanceRecord | undefined>;
+  inspectModels?(sessionId: string, instanceId?: string): Promise<{ current?: WorkerModel; available: WorkerModel[] }>;
+  setSessionModel?(sessionId: string, model: WorkerModel, instanceId?: string): Promise<WorkerModel>;
   stopAll(): Promise<void>;
   listSessions(): Promise<SessionIndexRecord[]>;
 }
@@ -118,6 +121,56 @@ export class GatewayWorkerManager implements GatewayWorkerService {
       return;
     }
     await this.background.stop(sessionId, abortRunning);
+  }
+
+  /**
+   * 按 route 选中的 owner 读取当前模型与可用模型, 不向用户 session 发送探针。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 当前模型与可用模型列表。
+   * @throws {BackgroundWorkerManagerError} 没有可用 owner 时抛出。
+   */
+  async inspectModels(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<{ current?: WorkerModel; available: WorkerModel[] }> {
+    const owner = await this.getAvailableOwner(sessionId, instanceId);
+    if (!owner) {
+      throw new BackgroundWorkerManagerError(
+        "worker_not_found",
+        `session ${sessionId} 当前没有可用于模型查询的 Pi runtime。`,
+      );
+    }
+    return owner.mode === "ui"
+      ? this.ui.inspectModels(sessionId, owner.instanceId)
+      : this.background.inspectModels(sessionId, owner.instanceId);
+  }
+
+  /**
+   * 按 route 选中的 owner 切换模型, 并返回回读核实的实际模型。
+   *
+   * @param sessionId Pi session ID。
+   * @param model 目标模型。
+   * @param instanceId 可选的目标实例 ID。
+   * @returns 回读核实后的实际模型。
+   * @throws {BackgroundWorkerManagerError} 没有可用 owner 时抛出。
+   */
+  async setSessionModel(
+    sessionId: string,
+    model: WorkerModel,
+    instanceId?: string,
+  ): Promise<WorkerModel> {
+    const owner = await this.getAvailableOwner(sessionId, instanceId);
+    if (!owner) {
+      throw new BackgroundWorkerManagerError(
+        "worker_not_found",
+        `session ${sessionId} 当前没有可用于模型切换的 Pi runtime。`,
+      );
+    }
+    return owner.mode === "ui"
+      ? this.ui.setSessionModel(sessionId, model, owner.instanceId)
+      : this.background.setSessionModel(sessionId, model, owner.instanceId);
   }
 
   /**

@@ -9,9 +9,32 @@ import { isProcessAlive } from "../system/process-liveness.ts";
 import { GatewayLease } from "../registry/gateway-lease.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { UiWorkerLaunchRecord, UiWorkerRegistration } from "./ui-worker-types.ts";
+import { isWorkerModelErrorCode, WorkerModelError } from "../runtime/worker-model.ts";
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const MAX_LAUNCH_RECORD_BYTES = 64 * 1024;
+
+/** UI worker IPC 可跨进程传递的稳定错误码。 */
+const UI_WORKER_IPC_ERROR_CODES = [
+  "pipe_unavailable",
+  "invalid_frame",
+  "handshake_rejected",
+  "worker_disconnected",
+  "worker_busy",
+  "request_timeout",
+  "launch_record_invalid",
+  "project_not_registered",
+] as const;
+
+/**
+ * 判断 IPC frame 中的错误码是否为已知 UI IPC 错误类别。
+ *
+ * @param value 待检查值。
+ * @returns 已知类别时返回 true。
+ */
+function isUiWorkerIpcErrorCode(value: unknown): value is UiWorkerIpcError["code"] {
+  return typeof value === "string" && (UI_WORKER_IPC_ERROR_CODES as readonly string[]).includes(value);
+}
 
 /**
  * 表示 UI worker 本机 IPC 的握手、协议或连接状态不安全。
@@ -29,6 +52,7 @@ export class UiWorkerIpcError extends Error {
       | "invalid_frame"
       | "handshake_rejected"
       | "worker_disconnected"
+      | "worker_busy"
       | "request_timeout"
       | "launch_record_invalid"
       | "project_not_registered",
@@ -659,6 +683,11 @@ export class UiWorkerIpcClient extends EventEmitter {
         false,
         undefined,
         error instanceof Error ? error.message : "UI worker request 失败。",
+        error instanceof WorkerModelError
+          ? error.code
+          : error instanceof UiWorkerIpcError
+            ? error.code
+            : undefined,
       );
     }
   }
@@ -823,10 +852,24 @@ class JsonLinePeer extends EventEmitter {
    * @param success 是否成功。
    * @param data 成功结果。
    * @param error 失败说明。
+   * @param errorCode 可选的脱敏模型错误类别。
    * @returns 无返回值。
    */
-  respond(requestId: string, success: boolean, data?: unknown, error?: string): void {
-    this.send({ kind: "response", requestId, success, ...(data === undefined ? {} : { data }), ...(error ? { error } : {}) });
+  respond(
+    requestId: string,
+    success: boolean,
+    data?: unknown,
+    error?: string,
+    errorCode?: string,
+  ): void {
+    this.send({
+      kind: "response",
+      requestId,
+      success,
+      ...(data === undefined ? {} : { data }),
+      ...(error ? { error } : {}),
+      ...(errorCode ? { errorCode } : {}),
+    });
   }
 
   /**
@@ -900,6 +943,13 @@ class JsonLinePeer extends EventEmitter {
         }
         if (frame.success === true) {
           pending.resolve(frame.data);
+        } else if (isWorkerModelErrorCode(frame.errorCode)) {
+          pending.reject(new WorkerModelError(frame.errorCode));
+        } else if (isUiWorkerIpcErrorCode(frame.errorCode)) {
+          pending.reject(new UiWorkerIpcError(
+            frame.errorCode,
+            typeof frame.error === "string" ? frame.error : "UI worker IPC request 被拒绝。",
+          ));
         } else {
           pending.reject(new UiWorkerIpcError(
             "worker_disconnected",
@@ -961,6 +1011,11 @@ class JsonLinePeer extends EventEmitter {
         false,
         undefined,
         error instanceof Error ? error.message : "UI worker IPC request 失败。",
+        error instanceof WorkerModelError
+          ? error.code
+          : error instanceof UiWorkerIpcError
+            ? error.code
+            : undefined,
       );
     }
   }

@@ -111,6 +111,22 @@ test("通知在 token 新鲜时直接发送, 正文带勿回复提示", async ()
   }
 });
 
+test("交互通知保留用户回复语义, 不附加勿回复尾标", async () => {
+  const directory = await createTemporaryDirectory();
+  try {
+    const store = new ContextTokenStore(directory);
+    await store.record({ recipientId: "wx-user-1", contextToken: "token-live" });
+    const api = createFakeApi();
+    const service = new NotificationService(api as never, store, createFakeConfigStore());
+    const result = await service.notifyInteractive({ title: "待审核", text: "请回复通过或修改" });
+    assert.equal(result.kind, "sent");
+    assert.match(api.calls[0].text, /请回复通过或修改/);
+    assert.doesNotMatch(api.calls[0].text, /请勿直接回复/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("token 过期时按 queue 策略积压, drop 策略直接丢弃", async () => {
   const directory = await createTemporaryDirectory();
   try {

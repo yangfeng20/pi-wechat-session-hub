@@ -1,10 +1,18 @@
 import { tokenizeCommandArguments, CommandTokenizeError } from "../commands/tokenizer.ts";
 import type { RuntimeMode } from "../config/types.ts";
+import { parseModelCommandArgument } from "../router/model-intent.ts";
 
 export type GatewayCommand =
   | { kind: "help" }
   | { kind: "status" }
   | { kind: "renew" }
+  | { kind: "router"; action: "on" | "off" | "status" }
+  | {
+      kind: "routerModel";
+      action: "list" | "status" | "default" | "previous" | "select" | "index";
+      query?: string;
+      index?: number;
+    }
   | { kind: "projects"; arguments: string }
   | { kind: "new"; mode?: RuntimeMode; projectAlias?: string; name?: string }
   | { kind: "sessions"; projectAlias?: string; state: "default" | "active" | "saved" | "pending" | "all" }
@@ -69,6 +77,26 @@ export function parseGatewayCommand(text: string): GatewayCommand {
   if (commandName === "renew") {
     ensureNoArguments(arguments_);
     return { kind: "renew" };
+  }
+  if (commandName === "router") {
+    if (arguments_[0]?.toLowerCase() === "model") {
+      const intent = parseModelCommandArgument(arguments_.slice(1).join(" "));
+      if (intent.kind === "none") {
+        throw new GatewayCommandParseError(
+          "用法: /router model [list|default|previous|关键词或完整provider/id]",
+        );
+      }
+      return {
+        kind: "routerModel",
+        action: intent.kind,
+        ...(intent.query ? { query: intent.query } : {}),
+        ...(intent.index ? { index: intent.index } : {}),
+      };
+    }
+    if (arguments_.length !== 1 || !["on", "off", "status"].includes(arguments_[0])) {
+      throw new GatewayCommandParseError("用法: /router on|off|status");
+    }
+    return { kind: "router", action: arguments_[0] as "on" | "off" | "status" };
   }
   if (commandName === "projects") {
     return {
@@ -300,7 +328,7 @@ function extractRawArguments(input: string): string {
 }
 
 const GATEWAY_COMMAND_USAGE =
-  "用法: /new [--mode background|ui] [--project <alias>] [--name <名称>] | /sessions [--project <alias>] [--state active|saved|pending|all] | /watch [--all] | /resume <会话索引|名称> | /last [会话索引|名称] | /stop [会话索引|名称] | /retry <message-id> --confirm | /status | /projects | /help";
+  "用法: /new [--mode background|ui] [--project <alias>] [--name <名称>] | /sessions [--project <alias>] [--state active|saved|pending|all] | /watch [--all] | /resume <会话索引|名称> | /last [会话索引|名称] | /stop [会话索引|名称] | /retry <message-id> --confirm | /router on|off|status | /router model [list|default|previous|关键词或完整provider/id] | /status | /projects | /help";
 
 /**
  * 创建统一格式的 command usage 错误。

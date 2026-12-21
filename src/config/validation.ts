@@ -7,6 +7,7 @@ import type {
   ProjectDefinition,
   RuntimeConfiguration,
   RuntimeMode,
+  RoutingConfiguration,
   WechatConfiguration,
 } from "./types.ts";
 
@@ -50,6 +51,9 @@ export function validateConfiguration(
   const inputNotification = input.notification === undefined
     ? {}
     : asRecord(input.notification, "notification");
+  const inputRouting = input.routing === undefined
+    ? {}
+    : asRecord(input.routing, "routing");
 
   const candidate: Record<string, unknown> = {
     ...defaults,
@@ -65,6 +69,10 @@ export function validateConfiguration(
     notification: {
       ...defaults.notification,
       ...inputNotification,
+    },
+    routing: {
+      ...defaults.routing,
+      ...inputRouting,
     },
     allowedProjectRoots: input.allowedProjectRoots ?? defaults.allowedProjectRoots,
     projects: input.projects ?? defaults.projects,
@@ -136,6 +144,7 @@ export function validateConfiguration(
   const wechat = validateWechat(candidate.wechat);
   const runtime = validateRuntime(candidate.runtime);
   const notification = validateNotification(candidate.notification);
+  const routing = validateRouting(candidate.routing, projects);
 
   return {
     ...candidate,
@@ -147,6 +156,7 @@ export function validateConfiguration(
     wechat,
     runtime,
     notification,
+    routing,
   } as ManagerConfiguration;
 }
 
@@ -217,6 +227,79 @@ function validateNotification(value: unknown): NotificationConfiguration {
     );
   }
   return notification as NotificationConfiguration;
+}
+
+/**
+ * 校验智能路由配置并保留扩展字段。
+ *
+ * @param value 待校验配置。
+ * @param projects 已登记项目。
+ * @returns 规范化智能路由配置。
+ */
+function validateRouting(
+  value: unknown,
+  projects: Record<string, ProjectDefinition>,
+): RoutingConfiguration {
+  const routing = asRecord(value, "routing");
+  if (routing.mode !== "direct" && routing.mode !== "smart") {
+    throw new ConfigurationValidationError("routing.mode 只能是 direct 或 smart。");
+  }
+  if (typeof routing.routerSessionName !== "string" || !routing.routerSessionName.trim()) {
+    throw new ConfigurationValidationError("routing.routerSessionName 必须是非空字符串。");
+  }
+  if (routing.routerProject !== undefined) {
+    if (typeof routing.routerProject !== "string") {
+      throw new ConfigurationValidationError("routing.routerProject 必须是项目 alias 字符串。");
+    }
+    assertProjectAlias(routing.routerProject);
+    if (!Object.hasOwn(projects, routing.routerProject)) {
+      throw new ConfigurationValidationError(
+        `routing.routerProject 引用了未登记的项目 alias: ${routing.routerProject}。`,
+      );
+    }
+  }
+  if (routing.systemPrompt !== undefined && typeof routing.systemPrompt !== "string") {
+    throw new ConfigurationValidationError("routing.systemPrompt 必须是字符串。");
+  }
+  if (routing.model !== undefined) {
+    if (typeof routing.model !== "object" || routing.model === null || Array.isArray(routing.model)) {
+      throw new ConfigurationValidationError("routing.model 必须是包含 provider 与 id 的对象。");
+    }
+    const model = routing.model as Record<string, unknown>;
+    if (typeof model.provider !== "string" || !model.provider.trim()) {
+      throw new ConfigurationValidationError("routing.model.provider 必须是非空字符串。");
+    }
+    if (typeof model.id !== "string" || !model.id.trim()) {
+      throw new ConfigurationValidationError("routing.model.id 必须是非空字符串。");
+    }
+  }
+  if (routing.context !== undefined) {
+    if (typeof routing.context !== "object" || routing.context === null || Array.isArray(routing.context)) {
+      throw new ConfigurationValidationError("routing.context 必须是对象。");
+    }
+    const context = routing.context as Record<string, unknown>;
+    if (context.recentTurns !== undefined) {
+      if (!Number.isInteger(context.recentTurns) || (context.recentTurns as number) < 1 || (context.recentTurns as number) > 20) {
+        throw new ConfigurationValidationError("routing.context.recentTurns 必须是 1 到 20 的整数。");
+      }
+    }
+    if (context.maxHistoryTokens !== undefined) {
+      if (!Number.isInteger(context.maxHistoryTokens) || (context.maxHistoryTokens as number) < 0) {
+        throw new ConfigurationValidationError("routing.context.maxHistoryTokens 必须是非负整数。");
+      }
+    }
+  }
+  return {
+    ...routing,
+    mode: routing.mode,
+    routerSessionName: routing.routerSessionName.trim(),
+    ...(routing.model === undefined ? {} : {
+      model: {
+        provider: (routing.model as Record<string, unknown>).provider as string,
+        id: (routing.model as Record<string, unknown>).id as string,
+      },
+    }),
+  } as RoutingConfiguration;
 }
 
 /**

@@ -17,6 +17,13 @@ import {
   readUiWorkerLaunchRecord,
 } from "./ui-worker-ipc.ts";
 import type { UiWorkerLaunchRecord, UiWorkerRegistration } from "./ui-worker-types.ts";
+import {
+  modelsEqual,
+  toWorkerModel,
+  WorkerModelError,
+  modelErrorFromText,
+  type WorkerModel,
+} from "../runtime/worker-model.ts";
 
 interface PendingUiPrompt {
   expectedText: string;
@@ -69,6 +76,7 @@ export class UiWorkerExtensionBridge {
   private lastDisconnectReason: string | undefined;
   private initialSessionId?: string;
   private latestAssistantText = "";
+  private latestModelError: WorkerModelError | undefined;
   private pendingPrompt?: PendingUiPrompt;
   private readonly idleWaiters = new Set<() => void>();
   private readonly launchId: string;
@@ -183,6 +191,7 @@ export class UiWorkerExtensionBridge {
   onAgentStart(): void {
     if (this.pendingPrompt?.remoteTurnStarted) {
       this.latestAssistantText = "";
+      this.latestModelError = undefined;
     }
     this.sendState("running");
   }
@@ -207,6 +216,13 @@ export class UiWorkerExtensionBridge {
       this.latestAssistantText = "";
       return;
     }
+    if (
+      this.pendingPrompt?.remoteTurnStarted &&
+      event.message.role === "assistant" &&
+      event.message.stopReason === "error"
+    ) {
+      this.latestModelError = modelErrorFromText(event.message.errorMessage);
+    }
     const text = extractAssistantText(event.message);
     if (this.pendingPrompt?.remoteTurnStarted && event.message.role === "assistant" && text) {
       this.latestAssistantText = text;
@@ -223,7 +239,9 @@ export class UiWorkerExtensionBridge {
     const pending = this.pendingPrompt;
     if (pending?.remoteTurnStarted) {
       this.pendingPrompt = undefined;
-      if (this.latestAssistantText) {
+      if (this.latestModelError) {
+        pending.reject(this.latestModelError);
+      } else if (this.latestAssistantText) {
         pending.resolve({ reply: this.latestAssistantText });
       } else {
         pending.reject(new UiWorkerIpcError("worker_disconnected", "Pi turn settled, 但没有最终 assistant 文本。 "));
@@ -236,6 +254,7 @@ export class UiWorkerExtensionBridge {
     this.sendState("idle");
     this.client?.notify("turn_settled", { state: "idle" });
     this.latestAssistantText = "";
+    this.latestModelError = undefined;
   }
 
   /**
@@ -270,6 +289,8 @@ export class UiWorkerExtensionBridge {
   async onSessionShutdown(event: { reason: "quit" | "reload" | "new" | "resume" | "fork" }): Promise<void> {
     const pending = this.pendingPrompt;
     this.pendingPrompt = undefined;
+    this.latestModelError = undefined;
+    this.latestAssistantText = "";
     pending?.reject(new UiWorkerIpcError("worker_disconnected", "Pi session 正在关闭或切换, remote prompt 未完成。 "));
     if (event.reason !== "quit") {
       this.registration = undefined;
@@ -391,6 +412,12 @@ export class UiWorkerExtensionBridge {
     if (method === "prompt") {
       return this.handlePrompt(params);
     }
+    if (method === "inspect_models") {
+      return this.handleInspectModels();
+    }
+    if (method === "set_session_model") {
+      return this.handleSetSessionModel(params);
+    }
     if (method === "abort") {
       this.context?.abort();
       return { accepted: true };
@@ -429,6 +456,7 @@ export class UiWorkerExtensionBridge {
     const pi = this.pi;
     const agentWasIdle = this.context.isIdle();
     this.latestAssistantText = "";
+    this.latestModelError = undefined;
     const response = new Promise<unknown>((resolveResponse, rejectResponse) => {
       this.pendingPrompt = {
         expectedText: params.message as string,
@@ -448,6 +476,77 @@ export class UiWorkerExtensionBridge {
       pending?.reject(error instanceof Error ? error : new Error("pi.sendUserMessage failed"));
     }
     return response;
+  }
+
+  /**
+   * 通过当前 TUI 的 modelRegistry 读取模型列表, 不启动模型 turn。
+   *
+   * @returns 当前模型与可用模型列表。
+   * @throws {UiWorkerIpcError} session context 不可用或 turn 正忙时抛出。
+   */
+  private async handleInspectModels(): Promise<unknown> {
+    const context = this.context;
+    if (!context) {
+      throw new UiWorkerIpcError("worker_disconnected", "UI worker session context 不可用。 ");
+    }
+    this.assertModelControlIdle();
+    const current = toWorkerModel(context.model);
+    const registry = context.modelRegistry;
+    const available = typeof registry?.getAvailable === "function"
+      ? registry.getAvailable()
+          .map((entry: unknown) => toWorkerModel(entry))
+          .filter((entry: WorkerModel | undefined): entry is WorkerModel => entry !== undefined)
+      : [];
+    return { ...(current ? { current } : {}), available };
+  }
+
+  /**
+   * 通过当前 TUI 的 pi.setModel 切换模型并回读 context.model 核实。
+   *
+   * @param params Gateway 模型参数。
+   * @returns 回读核实后的实际模型。
+   * @throws {WorkerModelError} 模型不存在、无权限或回读不一致时抛出脱敏错误。
+   * @throws {UiWorkerIpcError} 参数无效、context 不可用或 turn 正忙时抛出。
+   */
+  private async handleSetSessionModel(params: Record<string, unknown>): Promise<unknown> {
+    const context = this.context;
+    const pi = this.pi;
+    if (!context || !pi) {
+      throw new UiWorkerIpcError("worker_disconnected", "UI worker session context 不可用。 ");
+    }
+    const target = toWorkerModel(params.model);
+    if (!target) {
+      throw new UiWorkerIpcError("invalid_frame", "Gateway 模型参数缺少 provider 或 id。 ");
+    }
+    this.assertModelControlIdle();
+    const registry = context.modelRegistry;
+    const found = typeof registry?.find === "function"
+      ? registry.find(target.provider, target.id)
+      : undefined;
+    if (!found) {
+      throw new WorkerModelError("model_not_found");
+    }
+    const success = await pi.setModel(found);
+    if (success !== true) {
+      throw new WorkerModelError("model_unauthorized");
+    }
+    const verified = toWorkerModel(context.model);
+    if (!modelsEqual(verified, target)) {
+      throw new WorkerModelError("model_verification_failed");
+    }
+    return verified;
+  }
+
+  /**
+   * 拒绝在 Gateway turn 或 Pi turn 运行期间读取或切换模型。
+   *
+   * @returns 空闲时正常结束。
+   * @throws {UiWorkerIpcError} 正在运行时抛出。
+   */
+  private assertModelControlIdle(): void {
+    if (this.pendingPrompt || !this.context?.isIdle()) {
+      throw new UiWorkerIpcError("worker_busy", "UI Pi turn 正在运行; 拒绝在 turn 中读取或切换模型。 ");
+    }
   }
 
   /**

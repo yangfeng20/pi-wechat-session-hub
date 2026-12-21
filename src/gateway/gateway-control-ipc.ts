@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { GatewayLease } from "../registry/gateway-lease.ts";
 
-export type GatewayControlAction = "status" | "stop" | "restart";
+export type GatewayControlAction = "status" | "stop" | "restart" | "extension";
 
 export interface GatewayControlHandlers {
   /**
@@ -14,7 +14,7 @@ export interface GatewayControlHandlers {
    * @param action Gateway 控制动作.
    * @returns 动作结果.
    */
-  handleAction(action: GatewayControlAction, operationId?: string): Promise<unknown>;
+  handleAction(action: GatewayControlAction, operationId?: string, payload?: Record<string, unknown>): Promise<unknown>;
   /**
    * 在控制结果已发出并关闭当前请求连接后执行生命周期收尾.
    *
@@ -168,6 +168,7 @@ export class GatewayControlServer {
       const action = parseAction(request.action);
       const operationId = typeof request.operationId === "string" ? request.operationId : undefined;
       const operationProof = typeof request.operationProof === "string" ? request.operationProof : undefined;
+      const payload = isRecord(request.payload) ? request.payload : undefined;
       if (
         (operationId !== undefined && (!isOperationId(operationId) || action !== "restart" || !operationProof)) ||
         (operationId === undefined && operationProof !== undefined)
@@ -182,7 +183,7 @@ export class GatewayControlServer {
       const credential = await readGatewayLeaseCredential(this.managerDirectory);
       await this.lease.assertOwned();
       if (
-        !verifyProof(credential.token, nonce, requestId, action, proof) ||
+        !verifyProof(credential.token, nonce, requestId, action, payload, proof) ||
         (operationId !== undefined && !verifyOperationProof(
           credential.token,
           nonce,
@@ -194,7 +195,7 @@ export class GatewayControlServer {
       ) {
         throw new GatewayControlError("authentication_failed", "后台控制客户端身份校验失败。");
       }
-      const result = await this.handlers.handleAction(action, operationId);
+      const result = await this.handlers.handleAction(action, operationId, payload);
       completedAction = action;
       completedOperationId = operationId;
       peer.send({ kind: "response", requestId, ok: true, result });
@@ -270,7 +271,11 @@ export class GatewayControlClient {
    */
   async request(
     action: GatewayControlAction,
-    options: { operationId?: string; responseTimeoutMs?: number } = {},
+    options: {
+      operationId?: string;
+      responseTimeoutMs?: number;
+      payload?: Record<string, unknown>;
+    } = {},
   ): Promise<unknown> {
     const operationId = options.operationId;
     const responseTimeoutMs = options.responseTimeoutMs ?? this.timeoutMs;
@@ -300,7 +305,8 @@ export class GatewayControlClient {
               operationProof: createOperationProof(credential.token, challenge.nonce, requestId, action, operationId),
             }
           : {}),
-        proof: createProof(credential.token, challenge.nonce, requestId, action),
+        ...(options.payload ? { payload: options.payload } : {}),
+        proof: createProof(credential.token, challenge.nonce, requestId, action, options.payload),
       });
       const response = await peer.nextMessage(responseTimeoutMs);
       if (
@@ -406,6 +412,7 @@ async function readGatewayLeaseCredential(managerDirectory: string): Promise<Gat
  * @param nonce 服务端随机 challenge。
  * @param requestId 本次 request UUID。
  * @param action 已验证控制动作。
+ * @param payload 可选受控 payload。
  * @returns base64url HMAC proof。
  */
 function createProof(
@@ -413,9 +420,13 @@ function createProof(
   nonce: string,
   requestId: string,
   action: GatewayControlAction,
+  payload?: Record<string, unknown>,
 ): string {
+  const proofInput = payload === undefined
+    ? { requestId, action }
+    : { requestId, action, payload };
   return createHmac("sha256", token)
-    .update(`${nonce}\n${JSON.stringify({ requestId, action })}`, "utf8")
+    .update(`${nonce}\n${JSON.stringify(proofInput)}`, "utf8")
     .digest("base64url");
 }
 
@@ -426,6 +437,7 @@ function createProof(
  * @param nonce 服务端随机 challenge。
  * @param requestId 本次 request UUID。
  * @param action 已验证控制动作。
+ * @param payload 可选受控 payload。
  * @param proof 客户端提供的 proof。
  * @returns proof 有效时返回 true。
  */
@@ -434,9 +446,10 @@ function verifyProof(
   nonce: string,
   requestId: string,
   action: GatewayControlAction,
+  payload: Record<string, unknown> | undefined,
   proof: string,
 ): boolean {
-  const expected = Buffer.from(createProof(token, nonce, requestId, action), "base64url");
+  const expected = Buffer.from(createProof(token, nonce, requestId, action, payload), "base64url");
   const actual = Buffer.from(proof, "base64url");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
@@ -508,7 +521,7 @@ function isOperationId(value: string): boolean {
  * @throws {GatewayControlError} 请求动作不受支持时抛出。
  */
 function parseAction(value: unknown): GatewayControlAction {
-  if (value === "status" || value === "stop" || value === "restart") {
+  if (value === "status" || value === "stop" || value === "restart" || value === "extension") {
     return value;
   }
   throw new GatewayControlError("protocol_error", "Gateway 控制动作不受支持。");
@@ -643,9 +656,18 @@ class GatewayControlPeer {
       return;
     }
     this.closed = true;
-    this.socket.end();
-    this.socket.destroy();
     this.fail(new GatewayControlError("not_running", "Gateway 控制连接已关闭。"));
+    if (this.socket.destroyed) {
+      return;
+    }
+    this.socket.end();
+    const timer = setTimeout(() => {
+      if (!this.socket.destroyed) {
+        this.socket.destroy();
+      }
+    }, 1000);
+    timer.unref();
+    this.socket.once("close", () => clearTimeout(timer));
   }
 
   /**
@@ -656,7 +678,7 @@ class GatewayControlPeer {
    */
   private handleData(chunk: string): void {
     this.input += chunk;
-    if (Buffer.byteLength(this.input, "utf8") > 128 * 1024) {
+    if (Buffer.byteLength(this.input, "utf8") > 1024 * 1024) {
       this.fail(new GatewayControlError("protocol_error", "Gateway 控制 frame 超出大小限制。"));
       this.socket.destroy();
       return;

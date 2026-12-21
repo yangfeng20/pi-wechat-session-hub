@@ -1,4 +1,8 @@
-import type { ManagerConfiguration, NotificationConfiguration } from "./types.ts";
+import type {
+  ManagerConfiguration,
+  NotificationConfiguration,
+  RoutingConfiguration,
+} from "./types.ts";
 import { getCredentialFilePath } from "./paths.ts";
 
 /**
@@ -9,6 +13,19 @@ import { getCredentialFilePath } from "./paths.ts";
 export function createDefaultNotificationConfiguration(): NotificationConfiguration {
   return {
     overflowPolicy: "queue",
+  };
+}
+
+/**
+ * 创建默认智能路由配置。
+ *
+ * @returns 智能路由默认配置。
+ */
+export function createDefaultRoutingConfiguration(): RoutingConfiguration {
+  return {
+    mode: "direct",
+    routerSessionName: "智能路由",
+    context: { recentTurns: 5, maxHistoryTokens: 2000 },
   };
 }
 
@@ -38,5 +55,6 @@ export function createDefaultConfiguration(
       maxQueuePerSession: 20,
     },
     notification: createDefaultNotificationConfiguration(),
+    routing: createDefaultRoutingConfiguration(),
   };
 }

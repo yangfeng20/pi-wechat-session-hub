@@ -25,6 +25,14 @@ import { UiWorkerManager } from "../runtime/ui-worker-manager.ts";
 import { resolveCurrentPiCli, type PiCliInvocation } from "../runtime/pi-cli.ts";
 import { UiWorkerIpcServer } from "./ui-worker-ipc.ts";
 import { WindowsTerminalLauncher } from "./windows-terminal-launcher.ts";
+import { SmartRouterService } from "../router/smart-router-service.ts";
+import { RouterTurnStore } from "../router/router-turn-store.ts";
+import { RouterCoordinator } from "../router/router-coordinator.ts";
+import { SessionModelStore } from "../router/model-store.ts";
+import { SessionModelService } from "../router/session-model-service.ts";
+import { ReviewStore } from "../review/store.ts";
+import { ReviewService, formatPendingReviews } from "../review/service.ts";
+import type { ReviewRecord } from "../review/types.ts";
 
 /**
  * Gateway runtime 在启动、在线、鉴权失效和停止过程中的状态。
@@ -78,6 +86,8 @@ export class GatewayRuntime extends EventEmitter {
     private readonly uiWorkerManager: UiWorkerManager,
     private readonly uiIpcServer: UiWorkerIpcServer,
     private readonly router: GatewayCommandRouter,
+    private readonly smartRouter: SmartRouterService,
+    private readonly reviewService: ReviewService,
     private readonly channel: IlinkChannelAdapter,
     private readonly notificationService?: NotificationService,
     private readonly notificationIngress?: NotificationIngressServer,
@@ -183,6 +193,27 @@ export class GatewayRuntime extends EventEmitter {
         ...(options.uiPlatform ? { platform: options.uiPlatform } : {}),
       });
       gatewayWorkerManager = new GatewayWorkerManager(workerManager, uiWorkerManager, registry);
+      const sessionModels = new SessionModelService({
+        store: new SessionModelStore(dataDirectory, lease),
+        workerManager: gatewayWorkerManager,
+        registry,
+        configStore: options.configStore,
+      });
+      const smartRouter = new SmartRouterService(
+        options.configStore,
+        options.projectService,
+        registry,
+        gatewayWorkerManager,
+        sessionModels,
+      );
+      const routerStore = new RouterTurnStore(dataDirectory, lease);
+      const routerCoordinator = new RouterCoordinator({
+        smartRouter,
+        store: routerStore,
+        registry,
+        workerManager: gatewayWorkerManager,
+        configStore: options.configStore,
+      });
       const api = new IlinkApiClient({
         credentials,
         ...(options.fetcher ? { fetcher: options.fetcher } : {}),
@@ -197,6 +228,12 @@ export class GatewayRuntime extends EventEmitter {
       );
       await notificationService.restoreBacklog().catch(() => undefined);
       const notificationIngress = new NotificationIngressServer(dataDirectory, notificationService);
+      const reviewService = new ReviewService(
+        new ReviewStore(dataDirectory, lease),
+        notificationService,
+        gatewayWorkerManager,
+        (sessionId, message) => smartRouter.promptWithFallback(sessionId, message, undefined, false, false),
+      );
       channel = new IlinkChannelAdapter(
         api,
         new IlinkCursorStore(join(dataDirectory, "ilink-sync.json"), lease),
@@ -211,6 +248,9 @@ export class GatewayRuntime extends EventEmitter {
         lease,
         processingIndicator: typingIndicator,
         notificationService,
+        smartRouter,
+        routerCoordinator,
+        reviewService,
         uiModeCapability: () => uiWorkerManager!.describeUiModeCapability(),
         replySink: (routeId, messageId, reply, replyContext) =>
           channel!.sendReply(routeId, messageId, reply, replyContext),
@@ -224,6 +264,8 @@ export class GatewayRuntime extends EventEmitter {
         uiWorkerManager,
         uiIpcServer,
         router,
+        smartRouter,
+        reviewService,
         channel,
         notificationService,
         notificationIngress,
@@ -284,6 +326,171 @@ export class GatewayRuntime extends EventEmitter {
   }
 
   /**
+   * 处理本机 Pi extension 通过 Gateway control IPC 发起的受控请求。
+   *
+   * @param payload 受控操作和参数。
+   * @returns 操作结果。
+   */
+  async handleExtensionRequest(payload: Record<string, unknown>): Promise<unknown> {
+    const operation = typeof payload.operation === "string" ? payload.operation : "";
+    const sourceSessionId = readOptionalString(payload, "sourceSessionId");
+    if (operation === "router_status") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      return this.smartRouter.status();
+    }
+    if (operation === "router_sessions") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      const sessions = await this.gatewayWorkerManager.listSessions();
+      const snapshot = await this.registry.readSnapshot();
+      const activeSessionIds = new Set(
+        Object.values(snapshot.instances)
+          .filter((instance) => instance.state !== "stale" && instance.state !== "stopping")
+          .map((instance) => instance.sessionId),
+      );
+      const state = payload.state === "all" || payload.state === "saved" || payload.state === "pending"
+        ? payload.state
+        : "active";
+      const project = typeof payload.project === "string" ? payload.project.trim() : "";
+      const query = typeof payload.query === "string" ? payload.query.trim().toLowerCase() : "";
+      const limit = clampInteger(payload.limit, 50, 1, 200);
+      const activeCount = sessions.filter((session) => activeSessionIds.has(session.sessionId)).length;
+      const pendingCount = sessions.filter((session) => session.state === "pending").length;
+      const savedCount = sessions.filter((session) => session.state === "saved").length;
+      const filtered = sessions.filter((session) => {
+        if (project && session.projectAlias !== project) {
+          return false;
+        }
+        if (state === "active" && !activeSessionIds.has(session.sessionId)) {
+          return false;
+        }
+        if (state === "saved" && session.state !== "saved") {
+          return false;
+        }
+        if (state === "pending" && session.state !== "pending") {
+          return false;
+        }
+        if (!query) {
+          return true;
+        }
+        return [
+          session.sessionId,
+          session.name ?? "",
+          session.projectAlias,
+          String(session.publicIndex ?? ""),
+        ].some((value) => value.toLowerCase().includes(query));
+      });
+      const visible = filtered.slice(0, limit).map((session) => ({
+        sessionId: session.sessionId,
+        ...(session.publicIndex === undefined ? {} : { publicIndex: session.publicIndex }),
+        ...(session.name ? { name: session.name } : {}),
+        projectAlias: session.projectAlias,
+        mode: session.mode,
+        state: session.state,
+        active: activeSessionIds.has(session.sessionId),
+        lastActivityAt: session.lastActivityAt,
+      }));
+      return {
+        total: sessions.length,
+        activeCount,
+        savedCount,
+        pendingCount,
+        state,
+        ...(project ? { project } : {}),
+        ...(query ? { query } : {}),
+        matched: filtered.length,
+        returned: visible.length,
+        truncated: filtered.length > visible.length,
+        sessions: visible,
+      };
+    }
+    if (operation === "router_set_default") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      return this.smartRouter.setDefaultTarget(readRequiredString(payload, "sessionId"));
+    }
+    if (operation === "router_dispatch") {
+      const turnId = readOptionalString(payload, "turnId");
+      const sessionId = readRequiredString(payload, "sessionId");
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "dispatch",
+        turnId: turnId ?? "",
+        sessionId,
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("路由决策未被接受: 轮次缺失、过期、跨轮、重复, 或目标为路由会话自身。");
+      }
+      return { accepted: true, message: "决策已记录, Hub 将在路由结束后用队列原文投递一次。" };
+    }
+    if (operation === "router_ask_user") {
+      const turnId = readOptionalString(payload, "turnId");
+      const question = readRequiredString(payload, "question");
+      const candidates = Array.isArray(payload.candidates)
+        ? payload.candidates.filter((entry): entry is string => typeof entry === "string").slice(0, 8)
+        : [];
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "ask",
+        turnId: turnId ?? "",
+        question,
+        candidates,
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("路由决策未被接受: 轮次缺失、过期、跨轮或重复。");
+      }
+      return { accepted: true, message: "澄清问题已记录。" };
+    }
+    if (operation === "review_request") {
+      return this.reviewService.request({
+        title: readRequiredString(payload, "title"),
+        category: readRequiredString(payload, "category"),
+        ...(typeof payload.subject === "string" ? { subject: payload.subject } : {}),
+        ...(typeof payload.summary === "string" ? { summary: payload.summary } : {}),
+        content: readRequiredString(payload, "content"),
+        sourceSessionId: readRequiredString(payload, "sourceSessionId"),
+        continuation: readContinuation(payload.continuation),
+      });
+    }
+    if (operation === "review_update") {
+      return this.reviewService.update(
+        readRequiredString(payload, "reviewId"),
+        readRequiredString(payload, "content"),
+        typeof payload.summary === "string" ? payload.summary : undefined,
+      );
+    }
+    if (operation === "review_list") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      const records = await this.reviewService.listPending();
+      return { records, text: formatPendingReviews(records) };
+    }
+    if (operation === "review_get") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      return this.reviewService.get(readRequiredString(payload, "reviewId"));
+    }
+    if (operation === "review_decide") {
+      const decision = readRequiredString(payload, "decision");
+      if (!["approve", "request_changes", "cancel", "reject"].includes(decision)) {
+        throw new Error("审核决定不受支持。");
+      }
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      return this.reviewService.decide(
+        readRequiredString(payload, "reviewId"),
+        decision as "approve" | "request_changes" | "cancel" | "reject",
+        typeof payload.feedback === "string" ? payload.feedback : undefined,
+      );
+    }
+    if (operation === "review_complete") {
+      return this.reviewService.complete(readRequiredString(payload, "reviewId"));
+    }
+    if (operation === "review_fail") {
+      return this.reviewService.fail(
+        readRequiredString(payload, "reviewId"),
+        readRequiredString(payload, "message"),
+      );
+    }
+    throw new Error("Hub extension 操作不受支持。");
+  }
+
+  /**
    * 停止 poller 与后台 Pi worker, detach 可见 UI pipe, 成功后删除 Gateway 状态并释放 lease。
    *
    * 正在执行的模型 turn 会自然结束, 不会被隐式 abort。任一 worker 无法安全停止时保留 lease。
@@ -332,6 +539,9 @@ export class GatewayRuntime extends EventEmitter {
     }
     await onControlReady?.(this.lease, this.registry);
     await this.recoverRoutes();
+    if (this.config.routing.mode === "smart") {
+      await this.smartRouter.enable(this.config.wechat.authorizedUserId, this.config).catch(() => undefined);
+    }
     await this.channel.start((message) => this.router.acceptInbound(message));
     if (this.currentState === "starting") {
       await this.setState("online");
@@ -748,4 +958,37 @@ function isValidRoute(route: RouteRecord): boolean {
  */
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+function readRequiredString(payload: Record<string, unknown>, key: string): string {
+  const value = payload[key];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Hub extension 参数 ${key} 必须是非空字符串。`);
+  }
+  return value;
+}
+
+function readOptionalString(payload: Record<string, unknown>, key: string): string | undefined {
+  const value = payload[key];
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function clampInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return fallback;
+  }
+  return Math.min(maximum, Math.max(minimum, value));
+}
+
+function readContinuation(value: unknown): ReviewRecord["continuation"] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {};
+  }
+  const record = value as Record<string, unknown>;
+  return {
+    ...(typeof record.onApprovePrompt === "string" ? { onApprovePrompt: record.onApprovePrompt } : {}),
+    ...(typeof record.onChangesRequestedPrompt === "string"
+      ? { onChangesRequestedPrompt: record.onChangesRequestedPrompt }
+      : {}),
+  };
 }

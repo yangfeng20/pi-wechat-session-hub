@@ -7,6 +7,7 @@ import type {
   ManagerEventRecord,
   RegistrySnapshot,
   RouteRecord,
+  RouterStateRecord,
   SessionIndexRecord,
   WorkerInstanceRecord,
 } from "./types.ts";
@@ -54,14 +55,18 @@ export class ManagerRegistry {
    */
   async readSnapshot(): Promise<RegistrySnapshot> {
     return this.withWriteQueue(async () => {
-      const [gateway, instances, routes, storedSessions] = await Promise.all([
+      const [gateway, instances, routes, storedSessions, router] = await Promise.all([
         this.readJson<GatewayStatusRecord | null>("gateway.json", null),
         this.readJson<Record<string, WorkerInstanceRecord>>("instances.json", {}),
         this.readJson<Record<string, RouteRecord>>("routes.json", {}),
         this.readJson<Record<string, SessionIndexRecord>>("session-index.json", {}),
+        this.readJson<RouterStateRecord>("router.json", {
+          mode: "direct",
+          updatedAt: new Date(0).toISOString(),
+        }),
       ]);
       const sessions = await this.ensurePublicSessionIndexes(storedSessions);
-      return { gateway, instances, routes, sessions };
+      return { gateway, instances, routes, sessions, router };
     });
   }
 
@@ -147,6 +152,16 @@ export class ManagerRegistry {
       return;
     }
     await this.updateRecord<RouteRecord>("routes.json", routeId, route);
+  }
+
+  /**
+   * 保存 Hub 智能路由状态。
+   *
+   * @param state 路由模式和默认目标。
+   * @returns 无返回值。
+   */
+  async setRouterState(state: RouterStateRecord): Promise<void> {
+    await this.writeJson("router.json", state);
   }
 
   /**

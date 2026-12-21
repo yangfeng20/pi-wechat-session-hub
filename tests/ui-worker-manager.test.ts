@@ -13,9 +13,10 @@ import { createStableNamedPipe, readUiWorkerLaunchRecord, UiWorkerIpcServer } fr
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
 import { ManagerRegistry } from "../src/registry/manager-registry.ts";
 import { ProjectService } from "../src/projects/project-service.ts";
-import { BackgroundWorkerManager } from "../src/runtime/background-worker-manager.ts";
+import { BackgroundWorkerManager, BackgroundWorkerManagerError } from "../src/runtime/background-worker-manager.ts";
 import { GatewayWorkerManager } from "../src/runtime/gateway-worker-manager.ts";
 import { UiWorkerManager, UiWorkerManagerError } from "../src/runtime/ui-worker-manager.ts";
+import { WorkerModelError } from "../src/runtime/worker-model.ts";
 
 interface FakeUiWorker {
   instanceId: string;
@@ -25,6 +26,14 @@ interface FakeUiWorker {
     cwd: string;
     idle: boolean;
     sessionName?: string;
+  };
+  modelState: {
+    current?: { provider: string; id: string; name?: string };
+    available: Array<{ provider: string; id: string; name?: string }>;
+    setModelResult: boolean;
+    nextAssistantError?: string;
+    deferSettle?: boolean;
+    settle?: () => void;
   };
   pi: ExtensionAPI;
   context: ExtensionContext;
@@ -55,29 +64,72 @@ function createFakeUiWorker(
     idle: true,
     sessionName: launch.sessionName,
   };
+  const modelState: FakeUiWorker["modelState"] = {
+    current: { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet" },
+    available: [
+      { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet" },
+      { provider: "openrouter", id: "openai/gpt-4o", name: "GPT-4o" },
+    ],
+    setModelResult: true,
+  };
   let bridge: UiWorkerExtensionBridge;
+  const settleTurn = (content: string): void => {
+    const errorMessage = modelState.nextAssistantError;
+    modelState.nextAssistantError = undefined;
+    bridge.onMessageEnd({
+      message: { role: "user", content: [{ type: "text", text: content }] },
+    });
+    bridge.onMessageEnd({
+      message: errorMessage
+        ? {
+            role: "assistant",
+            content: [{ type: "text", text: `UI fake partial: ${content}` }],
+            stopReason: "error",
+            errorMessage,
+          }
+        : { role: "assistant", content: [{ type: "text", text: `UI fake reply: ${content}` }] },
+    });
+    state.idle = true;
+    bridge.onAgentSettled();
+  };
   const pi = {
     setSessionName(name: string) {
       state.sessionName = name;
     },
+    setModel(model: { provider: string; id: string; name?: string }) {
+      if (!modelState.setModelResult) {
+        return false;
+      }
+      modelState.current = {
+        provider: model.provider,
+        id: model.id,
+        ...(model.name ? { name: model.name } : {}),
+      };
+      return true;
+    },
     sendUserMessage(content: string) {
+      state.idle = false;
       setImmediate(() => {
-        state.idle = false;
         bridge.onAgentStart();
-        bridge.onMessageEnd({
-          message: { role: "user", content: [{ type: "text", text: content }] },
-        });
-        bridge.onMessageEnd({
-          message: { role: "assistant", content: [{ type: "text", text: `UI fake reply: ${content}` }] },
-        });
-        state.idle = true;
-        bridge.onAgentSettled();
+        if (modelState.deferSettle) {
+          modelState.settle = () => settleTurn(content);
+          return;
+        }
+        settleTurn(content);
       });
     },
   } as unknown as ExtensionAPI;
   const context = {
     mode: "tui",
     cwd,
+    get model() {
+      return modelState.current;
+    },
+    modelRegistry: {
+      getAvailable: () => modelState.available,
+      find: (provider: string, id: string) =>
+        modelState.available.find((model) => model.provider === provider && model.id === id),
+    },
     sessionManager: {
       getSessionId: () => state.sessionId,
       getSessionFile: () => state.sessionFile,
@@ -94,7 +146,7 @@ function createFakeUiWorker(
     },
   } as unknown as ExtensionContext;
   bridge = new UiWorkerExtensionBridge(launch, projectService);
-  return { instanceId: launch.instanceId, state, pi, context, bridge };
+  return { instanceId: launch.instanceId, state, modelState, pi, context, bridge };
 }
 
 test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录", { timeout: 20000 }, async () => {
@@ -623,3 +675,120 @@ function createBlockingManager(options: {
     ...(options.probeCapability ? { probeCapability: options.probeCapability } : {}),
   });
 }
+
+test("UI 路由检查模型、切换回读, 忙碌拒绝且 assistant 错误脱敏透传", { timeout: 20000 }, async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-ui-model-"));
+  const agentDirectory = join(temporaryDirectory, "pi-agent");
+  const managerDirectory = join(agentDirectory, "wechat-session-manager");
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "model-demo");
+  const sessionsDirectory = join(temporaryDirectory, "pi-sessions");
+  await mkdir(projectPath, { recursive: true });
+  await mkdir(sessionsDirectory, { recursive: true });
+  const configStore = new ConfigurationStore(join(agentDirectory, "wechat-session-manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    projects: {
+      ...config.projects,
+      demo: { displayName: "UI 模型测试项目", path: projectPath },
+    },
+  }));
+  const projectService = new ProjectService(configStore);
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const endpoint = createStableNamedPipe(managerDirectory);
+  const server = new UiWorkerIpcServer(managerDirectory, registry, lease, { endpoint });
+  const workers: FakeUiWorker[] = [];
+  const launcher = {
+    launch: async (directory: string, cwd: string, launchId: string): Promise<void> => {
+      const launch = await readUiWorkerLaunchRecord(directory, launchId);
+      const sessionId = launch.sessionId ?? "fake-ui-model-session";
+      const sessionFile = launch.sessionFile ?? join(sessionsDirectory, `${sessionId}.jsonl`);
+      await writeFile(sessionFile, `${JSON.stringify({ id: sessionId })}\n`, "utf8");
+      const worker = createFakeUiWorker(launch, cwd, sessionId, sessionFile, projectService);
+      workers.push(worker);
+      await worker.bridge.attach(worker.pi, worker.context);
+    },
+  };
+  const uiManager = new UiWorkerManager({
+    managerDirectory,
+    projectService,
+    registry,
+    ipcServer: server,
+    launcher,
+    invocation: { command: process.execPath, args: [process.execPath] },
+    extensionPath: join(process.cwd(), "extensions", "wechat-session-hub.ts"),
+    registrationTimeoutMs: 5000,
+    shutdownTimeoutMs: 5000,
+    platform: "win32",
+    probeCapability: async () => ({ supported: true, executable: "C:/WindowsApps/wt.exe" }),
+  });
+  const gatewayWorkerManager = new GatewayWorkerManager(
+    {} as BackgroundWorkerManager,
+    uiManager,
+    registry,
+  );
+
+  try {
+    await server.listen();
+    const created = await uiManager.startNew("demo", "UI 模型测试");
+    const sessionId = created.sessionId;
+    const inspected = await gatewayWorkerManager.inspectModels!(sessionId);
+    assert.deepEqual(inspected.current, {
+      provider: "anthropic",
+      id: "claude-sonnet-4",
+      name: "Sonnet",
+    });
+    assert.deepEqual(inspected.available[1], {
+      provider: "openrouter",
+      id: "openai/gpt-4o",
+      name: "GPT-4o",
+    });
+
+    const switched = await gatewayWorkerManager.setSessionModel!(sessionId, {
+      provider: "openrouter",
+      id: "openai/gpt-4o",
+      name: "GPT-4o",
+    });
+    assert.equal(switched.provider, "openrouter");
+    assert.equal(switched.id, "openai/gpt-4o");
+    assert.equal((await uiManager.inspectModels(sessionId)).current?.id, "openai/gpt-4o");
+    await assert.rejects(
+      gatewayWorkerManager.inspectModels!("other-ui-session"),
+      (error: unknown) =>
+        error instanceof BackgroundWorkerManagerError && error.code === "worker_not_found",
+    );
+
+    workers[0].modelState.nextAssistantError = "401 invalid api key sk-SECRET-UI";
+    await assert.rejects(
+      gatewayWorkerManager.prompt(sessionId, "会失败的输入"),
+      (error: unknown) =>
+        error instanceof WorkerModelError &&
+        error.code === "model_unauthorized" &&
+        !error.message.includes("sk-SECRET-UI") &&
+        !error.message.includes("UI fake partial"),
+    );
+
+    workers[0].modelState.deferSettle = true;
+    const runningPrompt = uiManager.prompt(sessionId, "占用中的输入");
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    await assert.rejects(
+      uiManager.inspectModels(sessionId),
+      (error: unknown) => error instanceof UiWorkerManagerError && error.code === "worker_busy",
+    );
+    await assert.rejects(
+      uiManager.setSessionModel(sessionId, { provider: "anthropic", id: "claude-sonnet-4" }),
+      (error: unknown) => error instanceof UiWorkerManagerError && error.code === "worker_busy",
+    );
+    workers[0].modelState.settle?.();
+    await runningPrompt;
+  } finally {
+    for (const worker of workers) {
+      await worker.bridge.onSessionShutdown({ reason: "quit" }).catch(() => undefined);
+    }
+    await uiManager.detachGateway().catch(() => undefined);
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});

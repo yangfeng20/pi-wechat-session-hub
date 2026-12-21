@@ -19,8 +19,13 @@ import { GatewayLease } from "../registry/gateway-lease.ts";
 import type { SessionIndexRecord, WorkerInstanceRecord, WorkerMode } from "../registry/types.ts";
 import { BackgroundWorkerManagerError } from "../runtime/background-worker-manager.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
+import { WorkerModelError } from "../runtime/worker-model.ts";
 import { UiWorkerManagerError } from "../runtime/ui-worker-manager.ts";
 import type { NotificationService } from "./notification/notification-service.ts";
+import { RouterPromptError, SmartRouterService } from "../router/smart-router-service.ts";
+import type { RouterCoordinator } from "../router/router-coordinator.ts";
+import { ReviewService, formatPendingReviews, matchReview, parseReviewDecision, reviewSelector } from "../review/service.ts";
+import { ReviewStoreError } from "../review/store.ts";
 import {
   evaluateHealth,
   formatHealthState,
@@ -105,6 +110,9 @@ export class GatewayCommandRouter {
   private readonly replySink?: GatewayReplySink;
   private readonly processingIndicator?: GatewayProcessingIndicator;
   private readonly notificationService?: NotificationService;
+  private readonly smartRouter?: SmartRouterService;
+  private readonly routerCoordinator?: RouterCoordinator;
+  private readonly reviewService?: ReviewService;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
   private readonly longRunningNoticeMs: number;
 
@@ -123,6 +131,9 @@ export class GatewayCommandRouter {
     replySink?: GatewayReplySink;
     processingIndicator?: GatewayProcessingIndicator;
     notificationService?: NotificationService;
+    smartRouter?: SmartRouterService;
+    routerCoordinator?: RouterCoordinator;
+    reviewService?: ReviewService;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
     longRunningNoticeMs?: number;
   }) {
@@ -135,6 +146,9 @@ export class GatewayCommandRouter {
     this.replySink = options.replySink;
     this.processingIndicator = options.processingIndicator;
     this.notificationService = options.notificationService;
+    this.smartRouter = options.smartRouter;
+    this.routerCoordinator = options.routerCoordinator;
+    this.reviewService = options.reviewService;
     this.uiModeCapability = options.uiModeCapability;
     this.longRunningNoticeMs = options.longRunningNoticeMs ?? LONG_RUNNING_NOTICE_MS;
     this.queue.setSkippedNotifier((routeId, item) =>
@@ -214,7 +228,6 @@ export class GatewayCommandRouter {
         message.replyContext,
       );
     }
-
     const result = await this.queue.dispatch(
       routeId,
       message.messageId,
@@ -303,6 +316,66 @@ export class GatewayCommandRouter {
       state: enqueued.item.state,
       duplicate: enqueued.duplicate,
     };
+  }
+
+  /**
+   * 在 durable queue 处理器内处理审核回复。
+   *
+   * 非审核文本返回 undefined 交业务原文处理, 不截断; 歧义或陈旧回复返回受控说明,
+   * 绝不交业务会话。审核决定写入 messageId 去重后的同一队列, 重放不会二次审核。
+   *
+   * @param routeId 微信 route ID。
+   * @param text queue 原文。
+   * @returns 审核回复文本; 非审核消息返回 undefined。
+   */
+  private async handleReviewInbound(receivedAt: string, text: string): Promise<string | undefined> {
+    if (!this.reviewService) {
+      return undefined;
+    }
+    const normalized = text.trim().replace(/^(通过|批准|取消|放弃|拒绝|修改|调整|补充)(?=\S)/u, "$1 ");
+    const selector = reviewSelector(text);
+    if (selector === undefined) return undefined;
+    const decision = parseReviewDecision(normalized);
+    if (!decision) {
+      return undefined;
+    }
+    const pending = await this.reviewService.listPending();
+    const target = matchReview(pending, text);
+    if (target && Date.parse(target.updatedAt) > Date.parse(receivedAt)) {
+      return "消息入队后审核内容已变化, 请核实最新版本后再决定。";
+    }
+    if (selector && !target && !/^\d+$/.test(selector)) {
+      // 普通业务句如"通过日志排查"不能批准唯一待审项, 也不应被截断.
+      if (!/^(?:通过|批准|拒绝|取消|放弃)\s/u.test(text.trim())) return undefined;
+      return "未找到唯一匹配的审核标题, 未执行审核。";
+    }
+    if (pending.length === 0) {
+      return "当前没有待审核内容, 该审核回复未被处理, 也未发送给业务会话。";
+    }
+    if (!target) {
+      return `${formatPendingReviews(pending)}\n\n请补充标题或序号以明确目标; 未明确时不会执行审核, 也不会转交业务。`;
+    }
+    try {
+      const { record: updated, claimed } = await this.reviewService.decideOnce(
+        target.reviewId,
+        decision.decision,
+        decision.feedback,
+        target.version,
+      );
+      if (!claimed) {
+        return "该审核已处理或版本已变化, 本次不会重复决定。";
+      }
+      if (updated.failureMessage) {
+        return `审核「${updated.title}」已记录, 但来源续接未完成: ${updated.failureMessage}`;
+      }
+      return decision.decision === "approve"
+        ? `已通过「${updated.title}」v${updated.version}。${updated.status === "completed" ? "来源会话已回复。" : ""}`
+        : decision.decision === "request_changes"
+          ? `已记录「${updated.title}」的修改意见, 等待生成新版本。`
+          : `已${decision.decision === "cancel" ? "取消" : "拒绝"}「${updated.title}」。`;
+    } catch (error) {
+      return describeReviewRouterFailure(error);
+    }
   }
 
   /**
@@ -622,6 +695,21 @@ export class GatewayCommandRouter {
       );
     }
 
+    const stateText = indexedSession?.state === "pending" ? "待首次对话后落盘" : "活跃";
+    const modeText = requestedMode === "ui" ? "可见 UI" : "后台";
+    const sessionLabel = indexedSession?.name ?? `#${indexedSession?.publicIndex ?? "?"}`;
+    const routerStatus = await this.smartRouter?.status();
+    if (routerStatus?.mode === "smart") {
+      await this.smartRouter!.setDefaultTarget(session.sessionId);
+      return [
+        `**已创建会话** ${sessionLabel}`,
+        `项目：${alias}`,
+        `模式：${modeText}`,
+        `状态：${stateText}`,
+        "已设为智能路由的默认工作目标, 微信入口仍保持在智能路由会话。",
+      ].join("\n\n");
+    }
+
     try {
       await this.registry.setRoute(routeId, {
         sessionId: session.sessionId,
@@ -633,9 +721,6 @@ export class GatewayCommandRouter {
       await this.workerManager.stop(session.sessionId).catch(() => undefined);
       throw error;
     }
-    const stateText = indexedSession?.state === "pending" ? "待首次对话后落盘" : "活跃";
-    const modeText = requestedMode === "ui" ? "可见 UI" : "后台";
-    const sessionLabel = indexedSession?.name ?? `#${indexedSession?.publicIndex ?? "?"}`;
     return [
       `**已创建会话** ${sessionLabel}`,
       `项目：${alias}`,
@@ -877,6 +962,11 @@ export class GatewayCommandRouter {
     selector: string,
   ): Promise<string> {
     const session = await this.resolveSessionSelector(selector);
+    const routerStatus = await this.smartRouter?.status();
+    if (routerStatus?.mode === "smart") {
+      await this.smartRouter!.setDefaultTarget(session.sessionId);
+      return `智能路由默认工作目标已切换为 #${session.publicIndex ?? "?"} ${session.name ?? "未命名"}。微信入口仍保持在智能路由会话。`;
+    }
     const previousRoute = (await this.registry.readSnapshot()).routes[routeId];
     await this.workerManager.resume(session.sessionId);
     const snapshot = await this.registry.readSnapshot();
@@ -1045,13 +1135,21 @@ export class GatewayCommandRouter {
    *
    * @param routeId 微信 route ID。
    * @param text prompt 正文。
+   * @param messageId durable queue 消息 ID。
    * @returns Pi assistant 回复。
    */
-  private async handlePrompt(routeId: string, text: string): Promise<string> {
+  private async handlePrompt(routeId: string, text: string, messageId?: string): Promise<string> {
     const snapshot = await this.registry.readSnapshot();
     const binding = Object.hasOwn(snapshot.routes, routeId)
       ? snapshot.routes[routeId]
       : undefined;
+    if (this.smartRouter && snapshot.router.mode === "smart") {
+      if (!binding || binding.sessionId !== snapshot.router.routerSessionId) {
+        return "路由入口未就绪, 未投递消息。请用 /router on 恢复。";
+      }
+      if (!this.routerCoordinator || !messageId) return "缺少路由协调器或消息标识, 未投递消息。";
+      return this.routerCoordinator.coordinate({ routeId, messageId, text });
+    }
     if (!binding) {
       return "当前没有活动会话。请先使用 /new --project <alias> 创建后台会话, 再用 /resume <索引> 切换。";
     }
@@ -1197,6 +1295,10 @@ export class GatewayCommandRouter {
     item: DurableQueueItem,
     config: ManagerConfiguration,
   ): Promise<string> {
+    const reviewReply = await this.handleReviewInbound(item.receivedAt, item.text);
+    if (reviewReply !== undefined) {
+      return reviewReply;
+    }
     let command;
     try {
       command = parseGatewayCommand(item.text);
@@ -1206,7 +1308,7 @@ export class GatewayCommandRouter {
       }
       throw error;
     }
-    return this.processCommand(routeId, command, config);
+    return this.processCommand(routeId, command, config, item.messageId);
   }
 
   /**
@@ -1221,6 +1323,7 @@ export class GatewayCommandRouter {
     routeId: string,
     command: ReturnType<typeof parseGatewayCommand>,
     config: ManagerConfiguration,
+    messageId?: string,
   ): Promise<string> {
     try {
       switch (command.kind) {
@@ -1231,7 +1334,45 @@ export class GatewayCommandRouter {
         case "renew":
           // /renew 在入站路径已直接处理, 到达这里说明走了 queue 兼容路径。
           return "通知通道已续命。";
-        case "projects":
+        case "router":
+          if (!this.smartRouter) {
+            return "当前 Hub 未启用智能路由能力。";
+          }
+          if (command.action === "status") {
+            const status = await this.smartRouter.status();
+            const lines = [
+              `**智能路由状态**`,
+              `模式：${status.mode}`,
+              `路由历史: 最近 ${config.routing.context?.recentTurns ?? 5} 条, 摘要预算 ${config.routing.context?.maxHistoryTokens ?? 2000} tokens`,
+              `路由会话：${status.routerSession ? formatSessionLabel(status.routerSession) : "未创建"}`,
+              `默认工作目标：${status.defaultTargetSession ? formatSessionLabel(status.defaultTargetSession) : "未设置"}`,
+            ];
+            if (this.smartRouter.modelService) {
+              lines.push(await this.smartRouter.modelStatus());
+            }
+            return lines.join("\n\n");
+          }
+          return command.action === "on"
+            ? await this.smartRouter.enable(routeId, config)
+            : await this.smartRouter.disable(routeId, config);
+        case "routerModel":
+          if (!this.smartRouter?.modelService) {
+            return "当前 Hub 未启用会话模型管理能力。";
+          }
+          switch (command.action) {
+            case "list":
+              return await this.smartRouter.listModels();
+            case "status":
+              return await this.smartRouter.modelStatus();
+            case "default":
+              return await this.smartRouter.restoreDefaultModel();
+            case "previous":
+              return await this.smartRouter.restorePreviousModel();
+            case "index":
+              return await this.smartRouter.selectModel(command.index ?? 0);
+            case "select":
+              return await this.smartRouter.switchModel(command.query ?? "");
+          }
         case "projects":
           return await this.handleProjects(command.arguments);
         case "new":
@@ -1249,14 +1390,16 @@ export class GatewayCommandRouter {
         case "retry":
           return "`/retry` 需要由 queue 控制面直接处理, 不能作为普通 FIFO 消息执行。";
         case "prompt":
-          return await this.handlePrompt(routeId, command.text);
+          return await this.handlePrompt(routeId, command.text, messageId);
       }
     } catch (error) {
       if (
         error instanceof ProjectServiceError ||
         error instanceof BackgroundWorkerManagerError ||
         error instanceof UiWorkerManagerError ||
-        error instanceof DurableQueueError
+        error instanceof DurableQueueError ||
+        error instanceof WorkerModelError ||
+        error instanceof RouterPromptError
       ) {
         return error.message;
       }
@@ -1866,6 +2009,23 @@ function formatFailureSummary(failure: TurnFailure): string {
 }
 
 /**
+ * 将审核处理异常转为可安全展示的受控说明, 不暴露 provider 原文或异常正文。
+ *
+ * @param error 原始异常。
+ * @returns 中文说明。
+ */
+function describeReviewRouterFailure(error: unknown): string {
+  if (
+    error instanceof WorkerModelError ||
+    error instanceof RouterPromptError ||
+    error instanceof ReviewStoreError
+  ) {
+    return error.message;
+  }
+  return "审核处理失败, 结果未确认, 本次不重复处理也不重投。";
+}
+
+/**
  * 将失败消息正文压缩为单行预览, 避免提示占用过多屏幕。
  *
  * @param text 消息原文。
@@ -1911,6 +2071,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function formatSessionLabel(session: SessionIndexRecord): string {
+  return `#${session.publicIndex ?? "?"} ${session.name ?? session.projectAlias}`;
+}
+
 const GATEWAY_HELP_TEXT = [
   "**微信命令帮助**",
   "",
@@ -1928,6 +2092,8 @@ const GATEWAY_HELP_TEXT = [
   "- `/projects default <别名>`",
   "",
   "**Hub 状态与队列**",
+  "- `/router on|off|status` 开关或查看智能路由模式",
+  "- `/router model [list|status|default|previous|关键词或完整provider/id|序号]` 查询或切换路由模型",
   "- `/status` 查看连接与当前会话状态",
   "- `/watch [--all]` 总览运行中与异常会话, `--all` 查看全部",
   "- `/retry <message-id> --confirm` 重新执行失败消息 (可能产生副作用)",

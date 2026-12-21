@@ -30,6 +30,51 @@ test("后台控制 IPC 使用 Gateway lease 认证并可跨进程读取共享状
     const client = new GatewayControlClient(directory, { endpoint, timeoutMs: 1000 });
     assert.deepEqual(await client.request("status"), { action: "status", state: "online" });
     assert.deepEqual(await client.request("restart"), { action: "restart", state: "online" });
+    const received: Record<string, unknown>[] = [];
+    await server.close();
+    const extensionServer = new GatewayControlServer(directory, lease, {
+      handleAction: async (action, _operationId, payload) => {
+        received.push({ action, ...(payload ?? {}) });
+        return { accepted: true };
+      },
+    }, { endpoint, platform: process.platform });
+    await extensionServer.listen();
+    assert.deepEqual(
+      await client.request("extension", { payload: { operation: "router_status", value: "test" } }),
+      { accepted: true },
+    );
+    assert.deepEqual(received, [{ action: "extension", operation: "router_status", value: "test" }]);
+    await extensionServer.close();
+  } finally {
+    await server.close();
+    await lease.release();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("控制 IPC 可完整返回超过 128KB 的响应并优雅关闭", async () => {
+  const directory = await createTemporaryDirectory();
+  const endpoint = createGatewayControlEndpoint(directory);
+  const lease = await GatewayLease.acquire(directory);
+  const largeSessions = Array.from({ length: 488 }, (_, index) => ({
+    sessionId: `session-${index}`,
+    name: `会话 ${index}`,
+    projectAlias: "byai",
+    mode: "background",
+    state: "saved",
+    lastActivityAt: "2026-12-18T00:00:00.000Z",
+  }));
+  const server = new GatewayControlServer(directory, lease, {
+    handleAction: async () => ({ sessions: largeSessions }),
+  }, { endpoint, platform: process.platform });
+  try {
+    await server.listen();
+    const client = new GatewayControlClient(directory, { endpoint, timeoutMs: 2000 });
+    const result = await client.request("extension", {
+      payload: { operation: "router_sessions", state: "all" },
+      responseTimeoutMs: 5000,
+    }) as { sessions: unknown[] };
+    assert.equal(result.sessions.length, 488);
   } finally {
     await server.close();
     await lease.release();

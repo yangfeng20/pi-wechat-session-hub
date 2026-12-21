@@ -18,6 +18,7 @@ Pi WeChat Session Hub 是一个 Pi 扩展, 用微信管理本机多个 Pi 会话
 - [架构与会话行为](#架构与会话行为)
 - [本机命令](#本机命令)
 - [微信端命令](#微信端命令)
+- [智能路由与通用审核](#智能路由与通用审核)
 - [在微信端找回上下文](#在微信端找回上下文)
 - [配置](#配置)
 - [安全与运行边界](#安全与运行边界)
@@ -31,6 +32,8 @@ Pi WeChat Session Hub 是一个 Pi 扩展, 用微信管理本机多个 Pi 会话
 - 微信远程下发任务, 由本机 Pi 执行, 结果回到微信
 - 会话常驻: Pi TUI 全部关闭后仍可在微信继续对话
 - 前后台与多 runtime 接入: Pi 自己管理会话分支; Hub 只选择微信消息的目标 Pi runtime
+- 可选智能路由模式: 微信入口固定进入路由会话, 路由会话通过受控工具分派到工作会话
+- 通用人工审核: 任意 Pi session 可提交内容给微信审核, 支持通过、修改、取消和后续续接
 - 多项目多会话: 每个项目可开多个会话, 稳定数字索引 + 会话名即可切换
 - 恢复上下文: `/last` 只读回顾最近一轮对话, 不调模型不耗 token
 - 严格安全边界: 授权根目录白名单, 未知命令 fail-closed, 审计不记录正文与凭证
@@ -189,6 +192,7 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 /last [会话索引|名称]
 /stop [会话索引|名称]
 /retry <message-id> --confirm
+/router on|off|status
 /renew
 /watch [--all]
 /status
@@ -204,6 +208,7 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 | `/last` | **否** | 只读回顾目标会话最近一轮对话 |
 | `/stop` | 是 | 停止目标会话的 Pi worker |
 | `/retry` | 是 | 重新执行指定消息, 可能产生副作用 |
+| `/router on|off|status` | 是/否 | 开启、关闭或查看智能路由模式 |
 | `/renew` | **否** | 续命通知通道并补发积压通知, 不触发会话与模型 |
 | `/watch` | 否 | 默认总览「打开着」的会话; `--all` 查看全部历史会话 |
 | `/status` | 否 | 展示 Hub、当前会话与 UI 模式可用性 |
@@ -211,6 +216,8 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 | `/help` | 否 | 查看命令帮助 |
 
 `/new` 默认在后台创建会话, 也可显式使用 `/new --mode ui` 在新 Windows Terminal tab 中创建可见 UI 会话. `/sessions` 默认列出 Hub 管理的全部活跃前台和后台会话, 一次回复展示全部匹配会话, 以 **markdown 表格**展示索引、标题、模式与状态, 当前微信路由在标题后标记为 `（当前）`, 表格下方汇总涉及的项目. 标题优先显示 session name; 未命名时使用 Pi `/resume` 同样采用的首条用户文本, 最长 32 个 Unicode 字符, 超出以 `...` 省略. `/resume 3` 把微信 route 切换到索引为 `3` 的会话. 如果切换目标的 agent 已处于 idle, 回复会附带最近一次回复预览; 超过 3800 个 Unicode 字符时只显示结尾并提示完整内容仍在会话中. 如果 agent 正在运行, 只确认切换, 不发送旧回复. 索引在会话排序变化后保持不变, 不因列表重排而复用.
+
+`/router on` 会创建或恢复名为“智能路由”的后台 session, 保存当前 direct 工作会话, 并把微信 route 切到路由 session. smart 模式下, `/resume` 和 `/new` 只切换或设置默认工作目标, 微信入口仍保持在智能路由. `/router off` 会把微信 route 直接切回默认工作目标; 没有可用目标时会清空 route, 不会把普通消息留在路由 session.
 
 `/watch` 默认只展示**打开着**的会话(registry 中仍有 worker 实例)以及异常或断连会话; `/watch --all` 展开全部历史会话. 表格列包含索引、**最后提问**、项目、状态与相对活动时间, 「最后提问」直接取 transcript 中最后一条 user 消息, 比会话标题更能帮助回忆起该会话在做什么.
 
@@ -251,6 +258,63 @@ node "<包目录>/scripts/wx-notify.mjs" "CI 失败" "main 分支测试挂了" -
 3. 改为 `"drop"` 则过期通知直接拒绝, CLI 返回明确错误, 由调用方自行处理。
 
 `/renew` 在微信端零副作用: 不进队列、不触发 Pi turn、不耗 token, 只续命并补发积压。
+
+## 智能路由与通用审核
+
+智能路由下, Hub 先识别管理指令和审核回复. 其他消息由路由会话通过只读工具查询, 用 `router_dispatch` 或 `router_ask_user` 提交决策. Hub 校验轮次与目标, 投递队列原文, 把工作会话结果直接返回微信. 路由会话的普通交互保留原有工具, 只有微信决策轮次限制业务工具和写操作.
+
+关闭智能路由后, 微信 route 直接绑定保存的默认工作目标. smart 模式中的会话切换只修改默认工作目标, 不会把微信入口切离路由 session.
+
+所有 Pi session 都可以调用通用审核工具:
+
+- `review_request`: 创建待审核版本并通知微信.
+- `review_update`: 更新内容并递增版本.
+- `review_list` / `review_get`: 查询审核状态.
+- `review_decide`: 处理明确的通过、修改、取消或拒绝决定.
+
+审核记录保存在 Hub manager 目录的 `reviews.json`. 用户不需要输入内部审核 ID; 微信只有一条待审核内容时, `通过`、`修改: ...`、`取消` 即可. 多条记录时请用完整标题或序号, 例如 `通过 日报` 或 `修改 2: 补充测试结果`. 审核通过后, Hub 按记录保存的 continuation 恢复来源 Pi session.
+
+日报和周报可以直接复用 Pi 原生 scheduled runs: 定时任务绑定指定的日报或周报 session, session 读取对应 skill 生成正文后调用 `review_request`. Hub 只负责保存审核、微信交互和审核后的续接, 不另建 cron 调度器.
+
+### 智能路由的真实使用示例与默认继承
+
+开启 `/router on` 后, 微信入口固定进入路由会话. 常见输入与实际行为:
+
+| 你发送 | Hub 行为 |
+|---|---|
+| `继续排查短链问题` | 路由会话提交 #12 的内部会话 ID 后, Hub 把**这条原文**投给 #12, 只投一次 |
+| `交给 #12 处理这个问题` | 原文明确 #12 时直接投 #12, 优先于模型的澄清请求 |
+| `短链排查和短链分析这两个会话帮我处理` | 名称歧义时回复候选, 只保留最近一次有效澄清; 回 `1` 或 `#12` 后投**原始问题**, 不把回复字面量当任务 |
+| `查看默认目标` / `把默认目标设为 #12` | 确定性管理, 不调用模型; 只有唯一命中才修改默认目标 |
+| `默认目标的配置是什么意思` | 普通业务问题, 不被默认管理命令拦截, 按默认目标投递原文 |
+
+默认工作目标持久保存并被后续普通消息继承. smart 模式下 `/resume`、`/new` 只切换或设置默认目标, 不会把微信入口切离路由会话; 关闭智能路由后 route 直接使用保存的默认目标. 原文中的 `#N` 只对当前消息生效, 不修改默认目标. `#1` 不会匹配候选 `#12`; 带新任务正文的 `#12` 作为新任务投递, 不当成历史澄清选择. 目标 owner 正在运行时, Hub 有界等待其空闲后再投递一次, 不会在忙时抢先提交或重复 prompt; 超时则明确告知未派发.
+
+### 上下文预算与业务不重发
+
+路由轮次只注入有界摘要, 由 `routing.context.recentTurns`(默认 5)和 `routing.context.maxHistoryTokens`(默认 2000)控制; 过期的澄清与待选不再参与匹配. 摘要不含消息正文与凭证.
+
+每条入站消息按 `messageId` 在 durable queue 中幂等去重, 处理完成或失败后不自动重投:
+
+- 在去重窗口内, 同一 messageId 重放不会再投递. 用户主动重发相同文字会生成新 ID, 属于新的请求.
+- 目标不存在(404)、模型失败或结果不确定时, 只给一次脱敏失败说明, 不自动改投其他目标, 也不重投原文
+- `/retry <message-id> --confirm` 仅用于可恢复的队列项, 不能绕过已登记的路由投递记录. 结果未知时请先核对目标会话.
+- 仅路由模型在尚未提交业务决策时可用兜底模型重试一次. 业务会话失败时可恢复原模型, 不自动重发原文.
+
+### 模型选择与故障处理
+
+路由会话默认沿用 Pi 模型, 不改全局设置. 可选 `routing.model` 含 `provider` 和 `id`, 只用于路由会话首次配置与恢复默认. 每个工作会话独立保存模型和兜底, 不继承路由会话的切换.
+
+- 发 "路由现在用的什么模型?" 或 "有哪些模型可以用" 查看当前模型和目录.
+- 发 "路由模型换成 HY4 Flash"、"日报会话换成免费的混元"、"把 #12 换成 DeepSeek" 或 "当前工作会话切回上一个模型". 目标不明请补充 #索引. 多个模型匹配时在 5 分钟内回序号选择. "免费" 只按目录标识筛选, 不代表实际计费承诺.
+- 指令不依赖路由推理. 模型不可用时也可发 `/router model list`, 再发 `/router model 2`. `/router model` 查状态, `/router model previous` 切回上一个, `/router model default` 恢复配置或初始模型.
+- 切换先由 Pi 回读核实, 首次真实应答才验证推理可用性. 不向工作会话发送探测消息. 路由上下文只带本轮信封和工具链, 历史摘要用 UTF-8 字节数保守限制, 预算不含系统提示词和工具定义, 不删除原始 Pi 会话记录.
+
+### 审核使用与限制
+
+审核回复进入同一 durable queue 并按 `messageId` 去重, 重放旧“通过”不会误批下一单. 审核记录带版本号 `vN`; 认领时复核版本, 审核内容在消息排队期间变化时会拒绝旧回复. 纯文本回复不携带版本号, 请以最新通知为准. 多条待审核时必须写明标题或序号, 模糊批准不会执行. 歧义或没有待审核内容的回复只返回受控说明, 不会转交业务会话; 其他业务文本原文投递, 不被审核逻辑截断.
+
+`review_decide` 在 store 写锁内原子比对 pending 与版本并落盘, 并发决定只有一个生效, 来源会话续接最多派发一次. 续接失败或结果不确定只记录脱敏原因, 不自动重投、不自动恢复副作用; 审核记录不设置自动过期后重新执行, 需要重做时由来源会话显式发起新请求.
 
 ## 在微信端找回上下文
 
@@ -377,11 +441,17 @@ Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册
   },
   "notification": {
     "overflowPolicy": "queue"
+  },
+  "routing": {
+    "mode": "direct",
+    "routerSessionName": "智能路由",
+    "routerProject": "byai",
+    "context": { "recentTurns": 5, "maxHistoryTokens": 2000 }
   }
 }
 ```
 
-`notification.overflowPolicy` 控制通知通道 token 过期后的处理策略: `queue` 为积压待续命后补发 (默认), `drop` 为直接拒绝并返回错误。详见「通知入口」章节。
+`notification.overflowPolicy` 控制通知通道 token 过期后的处理策略: `queue` 为积压待续命后补发 (默认), `drop` 为直接拒绝并返回错误。`routing.mode` 为 `direct` 或 `smart`; `routing.routerSessionName` 指定智能路由 session 名称, `routing.routerProject` 可指定其项目 alias. `routing.context` 控制路由轮次注入的有界摘要: `recentTurns` 默认 5 条, `maxHistoryTokens` 默认 2000. 详见「通知入口」与「上下文预算与业务不重发」章节.
 
 缺省字段会使用安全默认值. 历史配置中的 `defaultMode` 字段为兼容旧配置保留, 不决定微信端 `/new` 的运行模式; `/new` 默认创建后台会话, 也可通过 `--mode ui` 显式创建可见 UI 会话. `wechat.credentialFile` 固定指向 manager 数据目录中的 `credentials.json`; reader 拒绝目录外路径、符号链接、未知 schema 或授权用户不匹配. QR 凭证只在文件不存在时 create-only 写入, 不读取或覆盖其他应用数据.
 
@@ -393,6 +463,8 @@ Windows 首次创建空 manager 目录时会关闭继承 ACL, 仅授权当前用
 - Gateway 通过 `manager.lock` 保证单实例. control IPC 使用当前 lease token 完成 HMAC challenge, UI attach 使用 manager 目录 ACL 保护的稳定随机 key; 在线状态由活跃 IPC 校验, 不依赖过期 `gateway.json`.
 - route 绑定、会话索引和 worker owner 持久保存; session 恢复前重新验证项目路径是否仍位于 `allowedProjectRoots`.
 - 审计事件不记录消息正文、模型输出或凭证. 队列只在未完成期间保存原消息及 `replyContext`; 完成后压缩移除 payload, 并保留最近 1000 个 messageId 的 SHA-256 摘要用于去重.
+- 智能路由使用独立 system prompt 和 `session_before_compact` 摘要; 路由模式、默认目标和审核记录由 Hub 结构化持久化, 不依赖模型记忆.
+- Gateway control IPC 的 extension 请求仍使用 lease HMAC 认证, 仅允许本机受控的路由和审核操作.
 - 通知入口使用 manager 目录 ACL 保护的 `notify-shared.key` HMAC 鉴权, 不监听 TCP; 通知积压仅存内存, 不落盘; 详见 ADR 0002.
 - iLink `sendtyping` 仅提供 best-effort "正在输入"提示. Pi turn settled 后 Hub 发送一条完整最终回复, 不做 token 级微信流式回传.
 - 关闭服务后不会自动登录或生成 QR. 自动启动仅由 `autoStartOnWindowsLogon` 和当前用户登录启动项控制.
