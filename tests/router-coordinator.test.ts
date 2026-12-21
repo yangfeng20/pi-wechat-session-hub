@@ -199,10 +199,48 @@ test("近期话题仅返回有界用户片段", async t => {
   const { directory } = await createEnvironment(t);
   const path = join(directory, "sample.jsonl");
   const line = (role: string, text: string) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
-  await writeFile(path, [line("user", "历史内容"), line("toolResult", "x".repeat(70000)), line("user", "检查路由模块\n附加详情"),
+  await writeFile(path, [line("user", "历史内容"), line("toolResult", "x".repeat(270000)), line("user", "检查路由模块\n附加详情"),
     line("assistant", "助手回复"), line("user", "token: 1234"), line("user", "[HUB_ROUTING_TURN:x]"), line("user", "检查 https://example.com"), "{"
   ].join("\n"));
   assert.deepEqual(await readRecentTopics(path), ["检查 [已隐藏]", "检查路由模块"]);
+});
+
+test("近期问答按轮配对, 最近两条最终回复保留结论和追问, 不含工具与思考", async t => {
+  const { directory } = await createEnvironment(t);
+  const path = join(directory, "pairs.jsonl");
+  const line = (role: string, text: string, stopReason?: string) => JSON.stringify({
+    type: "message", message: { role, stopReason, content: [
+      { type: "thinking", thinking: "隐藏思考" }, { type: "text", text },
+    ] },
+  });
+  await writeFile(path, [
+    line("user", "旧话题"), line("assistant", "旧答案", "stop"),
+    line("user", "进度"), line("assistant", "旧进度", "stop"),
+    line("user", "进度"), line("assistant", "调用工具", "toolUse"), line("toolResult", "工具结果".repeat(10000)),
+    line("assistant", "已修复免登\n```\n代码\n```\n要提交吗?", "stop"),
+    line("user", "再查一次"), line("assistant", "好".repeat(150) + "确认吗?", "stop"),
+  ].join("\n"));
+  const topics = await readRecentTopics(path);
+  assert.equal(topics.length, 3);
+  assert.equal(topics[0].split("助手: ")[1].length, 120);
+  assert.ok(topics[0].endsWith("确认吗?"));
+  assert.equal(topics[1], "用户: 进度\n助手: 已修复免登 … 要提交吗?");
+  assert.equal(topics[2], "进度");
+});
+
+test("不跨分支配对, 敏感问答、中断和未回复消息不借用上一轮答案", async t => {
+  const { directory } = await createEnvironment(t);
+  const path = join(directory, "branch.jsonl");
+  const entries = [
+    ["a", null, "user", "检查分支"], ["b", "a", "assistant", "密码: 不应显示", "stop"],
+    ["c", "b", "user", "token: 敏感"], ["d", "c", "assistant", "关联内容", "stop"],
+    ["e", "d", "user", "执行测试"], ["f", "e", "assistant", "未完成", "aborted"],
+    ["g", "f", "user", "另一个分支"], ["h", "g", "assistant", "无关回复", "stop"],
+    ["i", "f", "user", "继续"],
+  ];
+  await writeFile(path, entries.map(([id, parentId, role, content, stopReason]) =>
+    JSON.stringify({ id, parentId, type: "message", message: { role, content, stopReason } })).join("\n"));
+  assert.deepEqual(await readRecentTopics(path), ["继续", "执行测试", "检查分支"]);
 });
 
 test("GitHub 工单编号不是会话索引", async t => {

@@ -189,11 +189,12 @@ export class RouterCoordinator {
       return question;
     }
     const resolved = this.resolveCandidateSessionIds(ask?.candidates ?? [], snapshot);
-    const candidates = resolved.length ? resolved : Object.values(snapshot.instances)
+    const activeIds = new Set(Object.values(snapshot.instances)
       .filter(owner => owner.state !== "stale" && owner.state !== "stopping")
-      .map(owner => snapshot.sessions[owner.sessionId])
+      .map(owner => owner.sessionId));
+    const candidates = resolved.length ? resolved : Array.from(activeIds, id => snapshot.sessions[id])
       .filter(session => session && session.sessionId !== routerSessionId)
-      .slice(0, 8).map(session => ({ sessionId: session.sessionId, label: formatSession(session) }));
+      .map(session => ({ sessionId: session.sessionId, label: formatSession(session) }));
     return this.saveClarification(key, input.text, ask?.question ?? "目标会话不明确, 请选择工作会话:",
       candidates.map(entry => entry.label), candidates.map(entry => entry.sessionId), ask.message);
   }
@@ -670,7 +671,7 @@ function matchChoice(
     const label = candidates.find((entry) => labelIndex(entry) === Number(indexMatch[1]));
     return label ? candidateSessionIds[candidates.indexOf(label)] : undefined;
   }
-  const ordinal = text.match(/^(?:第|选择|选)?\s*(\d{1,2})\s*(?:个|项)?$/);
+  const ordinal = text.match(/^(?:第|选择|选)?\s*(\d{1,5})\s*(?:个|项|号)?$/);
   if (ordinal) {
     const index = Number(ordinal[1]) - 1;
     if (index >= 0 && index < candidateSessionIds.length) {

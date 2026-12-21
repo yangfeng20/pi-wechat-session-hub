@@ -717,12 +717,17 @@ export class SmartRouterService {
   }
 
   /** 近期话题仅供尚未决策的有效路由轮次读取. */
-  canReadTopics(source: string | undefined, turnId: string | undefined, candidate: string): boolean {
+  canReadTopics(source: string | undefined, turnId: string | undefined, candidate: string, active: boolean): boolean {
     const turn = source && this.activeTurns.get(source);
     if (!turn || !turnId || turn.turnId !== turnId || candidate === source || turn.decision ||
         !turn.startedAt || Date.now() - turn.startedAt > ROUTER_TURN_TTL_MS) return false;
     const seen = turn.topicSessions ??= new Set<string>();
-    if (seen.size >= 4 || seen.has(candidate)) return false;
+    if (seen.has(candidate)) return false;
+    if (!active) {
+      const count = turn.historicalTopicCount ?? 0;
+      if (count >= 4) return false;
+      turn.historicalTopicCount = count + 1;
+    }
     seen.add(candidate);
     return true;
   }

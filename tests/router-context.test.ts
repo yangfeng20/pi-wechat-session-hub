@@ -4,6 +4,7 @@ import {
   buildRouterContextMessages,
   buildRouterContextText,
   findRouterTurnIndex,
+  isRouterReceipt,
   ROUTER_TURN_MARKER,
   parseRouterTurnId,
   registerRouterContext,
@@ -24,9 +25,26 @@ test("扩展实际 context 回调只裁剪活动轮, 不重复注入历史摘要
   registerRouterContext({ on: (_name: string, handler: typeof callback) => { callback = handler; } } as never, () => active);
   const turn = [user(envelope), assistantTool("工具"), { role: "toolResult", content: "列表" }];
   const messages = [...Array(1000).fill(user("历史")), ...turn];
-  assert.deepEqual(callback({ messages }), { messages: turn });
+  assert.deepEqual(callback({ messages }), { messages: [user("原始用户消息: 继续"), ...turn.slice(1)] });
+  assert.equal(turn[0].content, envelope);
+  const blocks = [{ type: "text", text: envelope }];
+  assert.deepEqual(callback({ messages: [{ role: "user", content: blocks }] }), {
+    messages: [{ role: "user", content: [{ type: "text", text: "原始用户消息: 继续" }] }],
+  });
+  assert.equal(blocks[0].text, envelope);
   active = undefined;
   assert.equal(callback({ messages: [...messages, user("普通对话")] }), undefined);
+});
+
+test("只有本轮成功决策工具回执能替代最终文本", () => {
+  const prompt = "[HUB_ROUTING_TURN:hub-abc]\n原始用户消息: 测试";
+  const receipt = { role: "toolResult", toolName: "router_dispatch", details: { acceptedTurnId: "hub-abc" } };
+  assert.equal(isRouterReceipt(prompt, receipt), true);
+  assert.equal(isRouterReceipt(prompt, { ...receipt, toolName: "router_ask_user" }), true);
+  assert.equal(isRouterReceipt(prompt, { ...receipt, toolName: "router_list_sessions" }), false);
+  assert.equal(isRouterReceipt(prompt, { ...receipt, isError: true }), false);
+  assert.equal(isRouterReceipt(prompt, { ...receipt, details: { acceptedTurnId: "other" } }), false);
+  assert.equal(isRouterReceipt("普通消息", receipt), false);
 });
 
 function assistantTool(text: string): RouterContextMessage {

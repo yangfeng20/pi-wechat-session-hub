@@ -1,3 +1,4 @@
+import { isRouterReceipt } from "../router/router-context.ts";
 import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
@@ -222,6 +223,10 @@ export class UiWorkerExtensionBridge {
       event.message.stopReason === "error"
     ) {
       this.latestModelError = modelErrorFromText(event.message.errorMessage);
+    }
+    if (this.pendingPrompt?.remoteTurnStarted && isRouterReceipt(this.pendingPrompt.expectedText, event.message)) {
+      this.latestAssistantText = "路由决策已记录";
+      return;
     }
     const text = extractAssistantText(event.message);
     if (this.pendingPrompt?.remoteTurnStarted && event.message.role === "assistant" && text) {

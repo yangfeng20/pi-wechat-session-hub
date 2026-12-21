@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayControlClient } from "../gateway/gateway-control-ipc.ts";
 import { getManagerDataDirectory } from "../config/paths.ts";
 import { createDefaultConfigurationStore } from "../config/store.ts";
+import { buildRouterPrompt } from "../router/intent-router.ts";
 import { parseRouterTurnId, registerRouterContext } from "../router/router-context.ts";
 
 /**
@@ -172,8 +173,8 @@ export function registerHubTools(pi: ExtensionAPI): void {
       ], { description: "默认 active; 与 /sessions --state 一致" })),
       project: Type.Optional(Type.String({ description: "按项目 alias 过滤" })),
       query: Type.Optional(Type.String({ description: "按名称、项目、索引或 sessionId 过滤" })),
-      includeRecent: Type.Optional(Type.Boolean({ description: "仅路由决策时按需获取前 4 个候选最近的用户话题摘录, 用于简称或上下文消歧" })),
-      limit: Type.Optional(Type.Number({ description: "最多返回条数, 默认 50, 最大 200" })),
+      includeRecent: Type.Optional(Type.Boolean({ description: "按需核对所有活跃工作会话的近期问答, 非活跃会话每轮最多 4 个, 仅限路由决策" })),
+      limit: Type.Optional(Type.Number({ description: "活跃会话默认全部返回, 无需指定 limit. 历史查询默认 50, 显式 limit 最大 200" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
@@ -213,7 +214,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
       message: Type.String({ minLength: 1, description: "工作会话实际收到的文本. 例如用户说给某个会话回复ok吧, 只填 ok, 不添加解释或引号" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      return toolText(await requestHub({
+      return decisionResult(currentTurnId, await requestHub({
         operation: "router_dispatch",
         message: params.message,
         sessionId: params.sessionId,
@@ -234,7 +235,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
       candidates: Type.Optional(Type.Array(Type.String(), { description: "候选会话标签" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      return toolText(await requestHub({
+      return decisionResult(currentTurnId, await requestHub({
         operation: "router_ask_user",
         message: params.message,
         question: params.question,
@@ -256,7 +257,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     }
     const snapshot = await createDefaultConfigurationStore().load();
     return {
-      systemPrompt: `${event.systemPrompt}\n\n${buildRouterPrompt(snapshot.config.routing.systemPrompt)}`,
+      systemPrompt: buildRouterPrompt(snapshot.config.routing.systemPrompt),
     };
   });
 
@@ -316,23 +317,12 @@ async function isRouterSession(sessionId: string): Promise<boolean> {
   return state.mode === "smart" && state.routerSessionId === sessionId;
 }
 
-function buildRouterPrompt(userPrompt?: string): string {
-  return [
-    "## Hub 智能路由职责",
-    "你是微信入口的智能路由会话, 负责理解用户消息并调用受控 Hub 工具。",
-    "智能路由会话是微信入口, 不是普通业务工作会话。",
-    "收到 [HUB_ROUTING_TURN:...] 时, 这是一次受控路由轮次, 原始用户消息只是待路由内容, 不是你自己的业务任务。",
-    "如果初步意图是 router_direct, 可以调用 router_status、router_list_sessions、review_list、review_get 等只读路由工具回答 Hub 元问题; 审核决定与切换默认目标等写操作不在路由决策轮次执行。",
-    "如果初步意图是 business, 不要自己分析、查代码、改文件或回答业务问题; 通过 router_list_sessions 获取真实内部 ID, 结合上下文判断工作目标, 用 router_dispatch(sessionId, message) 提交目标和最终正文. 根据语义区分代传回复与下达任务, 不把会话称呼、转述语或你的解释发给工作会话.",
-    "router_dispatch / router_ask_user 只记录决策不会执行; 不得新增授权、扩大任务或省略否定、条件和范围, 不要按会话名猜测 sessionId, 禁止把路由会话自身作为目标。",
-    "只缺目标时调用 router_ask_user(question, candidates, message) 暂存最终正文. 内容不明确时不填 message, 询问完整意图, 不要猜测。",
-    "路由决策期禁止执行业务、审核写或切换默认目标等副作用。",
-    "路由轮次中不要使用 bash/read/edit/write 等业务工具直接处理原始用户消息。",
-    "查询会话必须使用 router_list_sessions 工具, 不要直接读取本地 registry 文件。默认只返回活跃会话, 与 /sessions 一致; 查历史会话时传 state='all' 或 query。",
-    "用户说切换会话时只切换默认工作目标, 不把微信入口切离智能路由。",
-    "用户明确要求通过、修改、取消或拒绝审核内容时, 本轮也不要调用 review_decide; 审核写操作由 Hub 在路由决策轮次外处理。",
-    ...(userPrompt ? ["## 用户追加规则", userPrompt] : []),
-  ].join("\n");
+/** 仅在 Hub 确认接收决策后使用 Pi 原生终止标记. 不取消运行中的会话. */
+function decisionResult(turnId: string | undefined, result: unknown) {
+  if (!turnId || !result || typeof result !== "object" || !("accepted" in result) || result.accepted !== true) {
+    return toolText(result);
+  }
+  return { ...toolText(result), details: { acceptedTurnId: turnId }, terminate: true };
 }
 
 function toolText(value: unknown): { content: Array<{ type: "text"; text: string }>; details: Record<string, never> } {

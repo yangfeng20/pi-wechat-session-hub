@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GatewayRuntime } from "../src/gateway/gateway-runtime.ts";
 import {
+  buildRouterPrompt,
   buildRouterTurnEnvelope,
   classifyRouterIntent,
 } from "../src/router/intent-router.ts";
@@ -68,12 +73,16 @@ test("微信口语模型查询读取入口的实际状态, 不请求推理", asy
   }
 });
 
-test("路由轮次信封要求业务问题调用 router_dispatch 或 router_ask_user", () => {
+test("路由固定规则只进入系统提示词, 信封仅承载动态信息", () => {
   const envelope = buildRouterTurnEnvelope("turn-1", "继续排查短链问题", "business");
   assert.match(envelope, /\[HUB_ROUTING_TURN:turn-1\]/);
-  assert.match(envelope, /router_dispatch/);
-  assert.match(envelope, /router_ask_user/);
-  assert.match(envelope, /不要用 bash\/read\/edit\/write/);
+  const prompt = buildRouterPrompt("额外限制");
+  assert.match(prompt, /router_dispatch/);
+  assert.match(prompt, /router_ask_user/);
+  assert.match(prompt, /不要用 bash\/read\/edit\/write/);
+  assert.match(prompt, /额外限制/);
+  assert.doesNotMatch(prompt, /turn-1|继续排查短链问题/);
+  assert.doesNotMatch(envelope, /router_dispatch|router_ask_user/);
 });
 
 test("路由会话 dispatch 后返回目标会话结果而不是自己的最终文本", async () => {
@@ -120,6 +129,37 @@ function createDecisionService(promptImpl: (message: string, service: SmartRoute
   return { service };
 }
 
+test("活跃会话超过 50 个仍能读取最后一个的近期问答, 不混入入口和离线会话", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hub-active-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sessionFile = join(dir, "history.jsonl");
+  await writeFile(sessionFile, [
+    { role: "user", content: "检查短链" }, { role: "assistant", content: "已修复, 要提交吗?", stopReason: "stop" },
+  ].map(message => JSON.stringify({ type: "message", message })).join("\n"));
+  const entries = [routerSession, ...Array.from({ length: 53 }, (_, i) => ({
+    ...routerSession, sessionId: "work-" + i, sessionFile, publicIndex: i + 2,
+  }))];
+  const snapshot = {
+    sessions: Object.fromEntries(entries.map(s => [s.sessionId, s])),
+    instances: entries.map(s => ({ sessionId: s.sessionId, state: s.sessionId === "work-52" ? "stale" : "idle" })),
+    router: { routerSessionId: routerSession.sessionId },
+  };
+  const { service } = createDecisionService(async (_prompt, smartRouter) => {
+    const response = await GatewayRuntime.prototype.handleExtensionRequest.call({
+      smartRouter, gatewayWorkerManager: { listSessions: async () => entries }, registry: { readSnapshot: async () => snapshot },
+    } as never, { operation: "router_sessions", sourceSessionId: routerSession.sessionId, turnId: "active-test", includeRecent: true }) as {
+      truncated: boolean; sessions: { sessionId: string; recentTopics?: string[] }[];
+    };
+    assert.equal(response.truncated, false);
+    assert.equal(response.sessions.length, 53);
+    assert.equal(response.sessions[0].recentTopics, undefined);
+    assert.equal(response.sessions.at(-1)?.sessionId, "work-51");
+    for (const row of response.sessions.slice(1)) assert.deepEqual(row.recentTopics, ["用户: 检查短链\n助手: 已修复, 要提交吗?"]);
+    return "已查询";
+  });
+  assert.equal((await service.planRouterTurn("有哪些活跃会话", "active-test", "有哪些活跃会话")).kind, "meta");
+});
+
 test("结构化决策拒绝缺失、跨轮、重复与自投", async () => {
   const { service } = createDecisionService(async () => "unused");
   const valid = {
@@ -134,10 +174,12 @@ test("结构化决策拒绝缺失、跨轮、重复与自投", async () => {
 
   const { service: svc } = createDecisionService(async (message, current) => {
     const turnId = (message.match(/\[HUB_ROUTING_TURN:([^\]]+)\]/) ?? [])[1];
-    assert.equal(current.canReadTopics("router-1", "wrong-turn", "other"), false);
-    assert.equal(current.canReadTopics("router-1", turnId, "router-1"), false);
-    for (const id of ["a", "b", "c", "d"]) assert.equal(current.canReadTopics("router-1", turnId, id), true);
-    assert.equal(current.canReadTopics("router-1", turnId, "e"), false);
+    assert.equal(current.canReadTopics("router-1", "wrong-turn", "other", true), false);
+    assert.equal(current.canReadTopics("router-1", turnId, "router-1", true), false);
+    for (const id of ["a", "b", "c", "d"]) assert.equal(current.canReadTopics("router-1", turnId, id, false), true);
+    assert.equal(current.canReadTopics("router-1", turnId, "e", false), false);
+    assert.equal(current.canReadTopics("router-1", turnId, "active-5", true), true);
+    assert.equal(current.canReadTopics("router-1", turnId, "active-5", true), false);
     assert.equal(current.recordDecision("router-1", "wrong-turn", valid), false);
     assert.equal(current.recordDecision("router-1", turnId, {
       ...valid,
@@ -186,7 +228,8 @@ test("路由信封携带有界上下文, 不含业务原文以外的工具大结
   assert.match(envelope, /默认工作目标: #12 短链排查/u);
   assert.match(envelope, /未完成澄清: 请选择目标/u);
   assert.match(envelope, /delivered -> #7 日报/u);
-  assert.match(envelope, /只投递一次/u);
+  assert.match(buildRouterPrompt(), /只投递一次/u);
+  assert.ok(envelope.endsWith("原始用户消息: 原始问题"));
 });
 
 test("router_direct 与模型指令失败不回退重投, 仅业务轮次允许一次兜底", async () => {

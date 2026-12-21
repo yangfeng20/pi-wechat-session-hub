@@ -1,3 +1,4 @@
+import { isRouterReceipt } from "../router/router-context.ts";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { PiCliInvocation } from "./pi-cli.ts";
@@ -200,6 +201,10 @@ export class BackgroundPiWorker extends EventEmitter {
     const assistantMessages: string[] = [];
     const onMessageEnd = (event: Record<string, unknown>): void => {
       const agentMessage = asRecord(event.message);
+      if (agentMessage && isRouterReceipt(message, agentMessage)) {
+        assistantMessages.push("路由决策已记录");
+        return;
+      }
       if (agentMessage?.role !== "assistant") {
         return;
       }

@@ -353,7 +353,7 @@ export class GatewayRuntime extends EventEmitter {
         : "active";
       const project = typeof payload.project === "string" ? payload.project.trim() : "";
       const query = typeof payload.query === "string" ? payload.query.trim().toLowerCase() : "";
-      const limit = clampInteger(payload.limit, 50, 1, 200);
+      const limit = clampInteger(payload.limit, state === "active" ? sessions.length : 50, 1, 200);
       const activeCount = sessions.filter((session) => activeSessionIds.has(session.sessionId)).length;
       const pendingCount = sessions.filter((session) => session.state === "pending").length;
       const savedCount = sessions.filter((session) => session.state === "saved").length;
@@ -392,12 +392,16 @@ export class GatewayRuntime extends EventEmitter {
       }));
       if (payload.includeRecent === true && sourceSessionId === snapshot.router.routerSessionId) {
         const turnId = readOptionalString(payload, "turnId");
-        const selected = visible.filter(entry => entry.sessionId !== sourceSessionId).slice(0, 4)
-          .filter(entry => this.smartRouter.canReadTopics(sourceSessionId, turnId, entry.sessionId));
-        await Promise.all(selected.map(async entry => {
-          const file = snapshot.sessions[entry.sessionId]?.sessionFile;
-          if (file) Object.assign(entry, { recentTopics: await readRecentTopics(file) });
-        }));
+        const selected = visible.filter(entry =>
+          this.smartRouter.canReadTopics(sourceSessionId, turnId, entry.sessionId, entry.active));
+        // 限制同时打开的文件数, 不限制活跃工作会话数量.
+        const concurrency = 4;
+        for (let start = 0; start < selected.length; start += concurrency) {
+          await Promise.all(selected.slice(start, start + concurrency).map(async entry => {
+            const file = snapshot.sessions[entry.sessionId]?.sessionFile;
+            if (file) Object.assign(entry, { recentTopics: await readRecentTopics(file) });
+          }));
+        }
       }
       return {
         total: sessions.length,
@@ -436,7 +440,7 @@ export class GatewayRuntime extends EventEmitter {
       const turnId = readOptionalString(payload, "turnId");
       const question = readRequiredString(payload, "question");
       const candidates = Array.isArray(payload.candidates)
-        ? payload.candidates.filter((entry): entry is string => typeof entry === "string").slice(0, 8)
+        ? payload.candidates.filter((entry): entry is string => typeof entry === "string")
         : [];
       const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
         kind: "ask",

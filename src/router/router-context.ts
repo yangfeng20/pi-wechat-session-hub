@@ -49,6 +49,14 @@ export function parseRouterTurnId(prompt: string): string | undefined {
   return /^\[HUB_ROUTING_TURN:([A-Za-z0-9_-]{1,128})\](?:\r?\n|$)/u.exec(prompt)?.[1];
 }
 
+/** 终止型工具不会再生成 assistant 文本. 只承认本轮成功的 Hub 决策回执. */
+export function isRouterReceipt(prompt: string, message: Record<string, unknown>): boolean {
+  if (message.role !== "toolResult" || message.isError ||
+      (message.toolName !== "router_dispatch" && message.toolName !== "router_ask_user")) return false;
+  const turnId = parseRouterTurnId(prompt);
+  return !!turnId && isRecord(message.details) && message.details.acceptedTurnId === turnId;
+}
+
 /** 仅允许最后一条用户消息开启受控轮次, 不向历史信封回溯. */
 export function findRouterTurnIndex(messages: RouterContextMessage[], turnId?: string): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -135,7 +143,19 @@ export function registerRouterContext(pi: ExtensionAPI, activeTurn: () => string
     if (!id) return;
     const start = findRouterTurnIndex(event.messages as unknown as RouterContextMessage[], id);
     // Hub 已在信封中放入有界摘要, 不重复注入或读取历史会话.
-    return { messages: start < 0 ? [] : event.messages.slice(start) };
+    if (start < 0) return { messages: [] };
+    const messages = event.messages.slice(start);
+    const envelope = messages[0];
+    if (envelope.role !== "user") return { messages: [] };
+    // 不改 transcript. 轮次 ID 仅留在扩展与 Hub 之间, 不打断模型可复用的前缀.
+    const strip = (text: string) => text.replace(/^\[HUB_ROUTING_TURN:[A-Za-z0-9_-]+\]\s*/u, "");
+    messages[0] = {
+      ...envelope,
+      content: typeof envelope.content === "string" ? strip(envelope.content) :
+        envelope.content.map((block, index) => index === 0 && block.type === "text"
+          ? { ...block, text: strip(block.text) } : block),
+    };
+    return { messages };
   });
 }
 
