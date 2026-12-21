@@ -4,6 +4,7 @@ import type { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { RegistrySnapshot, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
 import type { RouterEnvelopeContext } from "./intent-router.ts";
+import { excerpt } from "./session-topics.ts";
 import { parseModelSelectionReply } from "./model-intent.ts";
 import {
   isClarificationExpired,
@@ -16,6 +17,15 @@ import {
   type RouterPlan,
   SmartRouterService,
 } from "./smart-router-service.ts";
+
+/** 仅保存微信侧可见的问答片段, 不把工作会话标签当成首行答案. */
+function summarizeExchange(userText: string, reply?: string, label?: string) {
+  const user = excerpt(userText, false);
+  if (!user) return undefined;
+  const prefix = label ? `[${label}]\n` : "";
+  const assistant = excerpt(reply?.startsWith(prefix) ? reply.slice(prefix.length) : reply, true);
+  return assistant ? { user, assistant } : { user };
+}
 
 /** 一次协调输入, 来自 durable queue 的 routeId 与 messageId。 */
 export interface RouterCoordinateInput {
@@ -130,7 +140,7 @@ export class RouterCoordinator {
     });
     if (!attempt.created) return this.replayReply(attempt.record);
 
-    const context = await this.buildContext();
+    const context = await this.buildContext(input.routeId);
     let plan: RouterPlan;
     try {
       plan = await this.options.smartRouter.planRouterTurn(input.text, turnId, input.text, context);
@@ -150,7 +160,7 @@ export class RouterCoordinator {
     await this.setAttemptTarget(key, target.sessionId, label, turnId);
     try {
       const reply = await this.deliverOnce(target, message, label);
-      await this.finish(key, "delivered", label, undefined, input.text, "delivered");
+      await this.finish(key, "delivered", label, undefined, input.text, "delivered", reply);
       return reply;
     } catch (error) {
       const reason = `${label} 投递失败: ${describeFailure(error)}`;
@@ -162,7 +172,7 @@ export class RouterCoordinator {
   /** 执行一份已锁定的路由决策, 结果与模型切换通知分开生成. */
   private async applyPlan(input: RouterCoordinateInput, key: string, turnId: string, plan: RouterPlan): Promise<string> {
     if (plan.kind === "meta") {
-      await this.finish(key, "delivered", undefined, undefined, input.text, "meta");
+      await this.finish(key, "delivered", undefined, undefined, input.text, "meta", plan.reply);
       return plan.reply;
     }
 
@@ -185,7 +195,7 @@ export class RouterCoordinator {
     const ask = decision?.kind === "ask" ? decision : undefined;
     if (!ask?.message?.trim()) {
       const question = ask?.question ?? "目标会话不明确或缺少有效正文, 请补充目标和要发送的内容。";
-      await this.finish(key, "failed", undefined, "未形成可投递的决策", input.text, "failed");
+      await this.finish(key, "failed", undefined, "未形成可投递的决策", input.text, "failed", question);
       return question;
     }
     const resolved = this.resolveCandidateSessionIds(ask?.candidates ?? [], snapshot);
@@ -272,7 +282,7 @@ export class RouterCoordinator {
    *
    * @returns 路由上下文。
    */
-  private async buildContext(): Promise<RouterEnvelopeContext> {
+  private async buildContext(routeId: string): Promise<RouterEnvelopeContext> {
     const { configStore, store } = this.options;
     const { config } = await configStore.load();
     const options = config.routing.context;
@@ -281,9 +291,9 @@ export class RouterCoordinator {
     const state = snapshot.context;
     const current = await this.options.smartRouter.getDefaultTarget();
     return {
-      ...state,
+      summaries: state.summaries.filter(entry => entry.routeId === routeId).slice(-recentTurns),
       defaultTarget: current && formatSession(current),
-      clarification: state.clarification && !isClarificationExpired(state.clarification)
+      clarification: state.clarification?.routeId === routeId && !isClarificationExpired(state.clarification)
         ? state.clarification : undefined,
       recentTurns,
       maxHistoryTokens: options?.maxHistoryTokens ?? 2000,
@@ -445,10 +455,11 @@ export class RouterCoordinator {
         message,
         createdAt: now,
       };
-      snapshot.context.clarification = { question, candidates, createdAt: now };
+      snapshot.context.clarification = { routeId: record.routeId, question, candidates, createdAt: now };
       snapshot.context.summaries = [
         ...snapshot.context.summaries,
-        { turnId: record.turnId ?? key, status: "clarifying", createdAt: now },
+        { turnId: record.turnId ?? key, routeId: record.routeId, status: "clarifying", createdAt: now,
+          exchange: summarizeExchange(originalMessage, question) },
       ];
     });
     return candidates.length
@@ -528,7 +539,7 @@ export class RouterCoordinator {
     const session = snapshot.sessions[sessionId];
     const message = record.clarification?.message;
     const label = session ? formatSession(session) : "所选会话";
-    const settle = async (status: "attempted" | "failed" | "delivered", reason?: string) => {
+    const settle = async (status: "attempted" | "failed" | "delivered", reason?: string, reply?: string) => {
       const now = new Date().toISOString();
       await this.options.store.update((current) => {
         for (const key of [record.key, replyKey]) {
@@ -541,9 +552,12 @@ export class RouterCoordinator {
           if (reason) existing.failureReason = reason;
           delete existing.clarification;
         }
-        delete current.context.clarification;
+        if (current.context.clarification?.routeId === record.routeId) delete current.context.clarification;
         if (status !== "attempted") {
-          current.context.summaries.push({ turnId: record.turnId ?? record.key, status, target: label, createdAt: now });
+          current.context.summaries.push({
+            turnId: record.turnId ?? record.key, routeId: record.routeId, status, target: label, createdAt: now,
+            exchange: summarizeExchange(record.clarification?.originalMessage ?? "", reply, label),
+          });
         }
       });
     };
@@ -561,7 +575,7 @@ export class RouterCoordinator {
       await settle("failed", reason);
       return `${label} 投递失败: ${reason}`;
     }
-    await settle("delivered");
+    await settle("delivered", undefined, result);
     return result;
   }
 
@@ -572,8 +586,9 @@ export class RouterCoordinator {
    * @param status 终态。
    * @param targetLabel 目标标签。
    * @param failureReason 脱敏失败原因。
-   * @param originalMessage 队列原文, 仅用于纠正未完成澄清时保留。
+   * @param originalMessage 用于提取微信问题片段的队列原文。
    * @param summaryStatus 摘要状态。
+   * @param reply 微信侧最终回复, 仅提取有限片段.
    * @returns 无返回值。
    */
   private async finish(
@@ -583,6 +598,7 @@ export class RouterCoordinator {
     failureReason: string | undefined,
     originalMessage: string,
     summaryStatus: RouterSummaryStatus,
+    reply?: string,
   ): Promise<void> {
     const now = new Date().toISOString();
     await this.options.store.update((snapshot) => {
@@ -604,11 +620,12 @@ export class RouterCoordinator {
         {
           turnId: record.turnId ?? key,
           status: summaryStatus,
+          routeId: record.routeId,
+          exchange: summarizeExchange(originalMessage, reply, targetLabel),
           ...(targetLabel ? { target: targetLabel } : {}),
           createdAt: now,
         },
       ];
-      void originalMessage;
     });
   }
 

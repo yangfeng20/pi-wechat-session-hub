@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
+import type { RouterEnvelopeContext } from "../src/router/intent-router.ts";
 import { readRecentTopics } from "../src/router/session-topics.ts";
 import { RouterCoordinator } from "../src/router/router-coordinator.ts";
 import { RouterPromptError, type RouterPlan, SmartRouterService } from "../src/router/smart-router-service.ts";
@@ -50,6 +51,7 @@ interface Environment {
   directory: string;
   targetPrompts: Array<{ sessionId: string; message: string; instanceId?: string }>;
   planned: string[];
+  contexts: RouterEnvelopeContext[];
   setPlan(plan: RouterPlan): void;
   setDefaultTarget(sessionId: string | undefined): void;
   setModelPending(next: boolean): void;
@@ -95,13 +97,18 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   const targetPrompts: Array<{ sessionId: string; message: string; instanceId?: string }> = [];
   let modelPending = options.modelPending ?? false;
   const planned: string[] = [];
+  const contexts: RouterEnvelopeContext[] = [];
   const fakeService = {
     get modelService() {
       return {
         hasPending: async () => modelPending,
       };
     },
-    planRouterTurn: async (text: string) => { planned.push(text); return plan; },
+    planRouterTurn: async (text: string, _turn: string, _original: string, context: RouterEnvelopeContext) => {
+      planned.push(text);
+      contexts.push(context);
+      return plan;
+    },
     promptWithFallback: async (sessionId: string, message: string, instanceId?: string) => {
       targetPrompts.push({ sessionId, message, instanceId });
       if (options.failTarget) {
@@ -146,6 +153,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     directory,
     targetPrompts,
     planned,
+    contexts,
     setPlan(next: RouterPlan) {
       plan = next;
     },
@@ -169,6 +177,27 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
 function dispatch(sessionId: string, message: string): RouterPlan {
   return { kind: "dispatch", intentHint: "business", decision: { kind: "dispatch", sessionId, message, turnId: "turn", createdAt: 1 } };
 }
+
+test("重建协调器后仍能接续微信问答, 不混入其他入口、历史工具或敏感字段", async t => {
+  const env = await createEnvironment(t, { plan: { kind: "meta", reply: "3 个活跃会话\n中间表格\n#488 智能路由" } });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "1", text: "目前有哪些活跃会话" });
+  const next = env.createCoordinator();
+  await next.coordinate({ routeId: "other", messageId: "2", text: "另一个用户" });
+  assert.equal(env.contexts[1].summaries.length, 0);
+  await next.coordinate({ routeId: "wx", messageId: "3", text: "现在呢" });
+  assert.deepEqual(env.contexts[2].summaries.at(-1)?.exchange, {
+    user: "目前有哪些活跃会话", assistant: "3 个活跃会话 … #488 智能路由",
+  });
+  assert.equal(env.contexts[2].summaries.length, 1);
+  env.setPlan({ kind: "meta", reply: "密码: 敏感答案" });
+  await next.coordinate({ routeId: "wx", messageId: "4", text: "查看状态" });
+  await next.coordinate({ routeId: "wx", messageId: "5", text: "token: 敏感问题" });
+  assert.doesNotMatch(JSON.stringify((await env.store.read()).context), /敏感问题|敏感答案|中间表格/);
+  env.setPlan(dispatch("shortlink", "检查"));
+  await next.coordinate({ routeId: "wx", messageId: "6", text: "去短链检查" });
+  assert.equal((await env.store.read()).context.summaries.at(-1)?.exchange?.assistant, "目标会话已完成处理");
+  assert.equal((await env.store.read()).context.summaries[0].exchange, undefined);
+});
 
 test("微信代传答复: 仅投递模型决定的正文, 不是从原文剪切", async t => {
   const env = await createEnvironment(t, {

@@ -213,6 +213,22 @@ test("路由模型在决策后报错时仍返回已记录决策, 不触发二次
   assert.equal(plan.kind, "dispatch");
 });
 
+test("紧接微信列表查询的短句可重新查状态并直接回复, 不能无依据复述", async () => {
+  const context = { summaries: [{ status: "meta", exchange: { user: "目前有哪些活跃会话", assistant: "3 个" } }] };
+  const { service } = createDecisionService(async (prompt, current) => {
+    assert.match(prompt, /目前有哪些活跃会话/);
+    assert.match(prompt, /初步意图: followup/);
+    current.recordToolCall("router-1", "router_sessions", {});
+    return "目前有 2 个活跃会话";
+  });
+  assert.deepEqual(await service.planRouterTurn("现在呢", "turn-f", "现在呢", context),
+    { kind: "meta", reply: "目前有 2 个活跃会话" });
+  const stale = createDecisionService(async () => "还是 3 个");
+  assert.equal((await stale.service.planRouterTurn("现在呢", "turn-s", "现在呢", context)).kind, "none");
+  assert.equal(classifyRouterIntent("继续排查短链问题", context), "business");
+  assert.equal(classifyRouterIntent("现在呢", { summaries: [{ status: "meta" }] }), "business");
+});
+
 test("业务问题无决策时返回 none, 不采信模型自己回答", async () => {
   const { service } = createDecisionService(async () => "模型自己分析出的业务答案");
   const plan = await service.planRouterTurn("继续排查短链问题", "turn-3", "继续排查短链问题");

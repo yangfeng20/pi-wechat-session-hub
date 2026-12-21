@@ -17,9 +17,11 @@ export type RouterAttemptStatus = "attempted" | "clarifying" | "delivered" | "fa
 /** 注入上下文用的短摘要状态。 */
 export type RouterSummaryStatus = "delivered" | "clarifying" | "failed" | "uncertain" | "meta";
 
-/** 最近路由轮次的短摘要, 不含工具大结果、业务回复或原文。 */
+/** 同一微信会话的近期问答片段, 不保存完整历史或工具结果. */
 export interface RouterSummary {
   turnId: string;
+  routeId?: string;
+  exchange?: { user: string; assistant?: string };
   status: RouterSummaryStatus;
   target?: string;
   createdAt: string;
@@ -54,7 +56,7 @@ export interface RouterAttemptRecord {
 export interface RouterContextState {
   summaries: RouterSummary[];
   defaultTarget?: string;
-  clarification?: { question: string; candidates: string[]; createdAt: string };
+  clarification?: { routeId?: string; question: string; candidates: string[]; createdAt: string };
 }
 
 /** 路由器轮次持久化快照。 */
@@ -309,6 +311,8 @@ function prune(snapshot: RouterTurnStoreSnapshot): void {
   if (snapshot.context.summaries.length > MAX_ROUTER_SUMMARIES) {
     snapshot.context.summaries = snapshot.context.summaries.slice(-MAX_ROUTER_SUMMARIES);
   }
+  // 旧状态标签可保留, 仅最近五轮允许附带问答片段.
+  for (const summary of snapshot.context.summaries.slice(0, -5)) delete summary.exchange;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

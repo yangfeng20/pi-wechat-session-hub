@@ -113,6 +113,16 @@ test("R3 摘要有界, 不含业务原文与工具结果, 含默认与未完成�
   assert.ok(!text.includes("大结果"));
 });
 
+test("微信近期问答按最新优先保留, 历史预算不能挤掉上一轮", () => {
+  const summaries = Array.from({ length: 5 }, (_, i) => ({
+    status: "meta", exchange: { user: "问题" + i, assistant: "回答".repeat(60) },
+  }));
+  const text = buildRouterContextText({ summaries }, { recentTurns: 5, maxHistoryTokens: 220 });
+  assert.ok(Buffer.byteLength(text) <= 220);
+  assert.match(text, /问题4/);
+  assert.doesNotMatch(text, /问题0/);
+});
+
 test("R3 maxHistoryTokens 限制注入规模且摘要不累计", () => {
   const state: RouterContextState = {
     summaries: Array.from({ length: 10 }, (_, index) => ({

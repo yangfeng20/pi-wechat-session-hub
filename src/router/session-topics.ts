@@ -1,7 +1,7 @@
 import { open } from "node:fs/promises";
 
 /** 只提取可见文本, 过滤敏感内容. 助手保留开头结论和末尾追问, 跳过代码块. */
-function excerpt(content: unknown, assistant: boolean): string {
+export function excerpt(content: unknown, assistant: boolean): string {
   const raw = typeof content === "string" ? content : Array.isArray(content)
     ? content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("\n")
     : "";

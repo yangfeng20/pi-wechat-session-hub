@@ -70,7 +70,7 @@ export function findRouterTurnIndex(messages: RouterContextMessage[], turnId?: s
 }
 
 /**
- * 构造有界结构化上下文注入文本, 不含业务原文、工具大结果或回复。
+ * 按新到旧构造有界微信问答摘录, 不带工具结果.
  *
  * @param state 持久化路由上下文状态。
  * @param options 有界参数。
@@ -80,20 +80,26 @@ export function buildRouterContextText(
   state: RouterEnvelopeContext,
   options: RouterContextOptions,
 ): string {
-  const summaries = state.summaries.slice(-Math.max(0, options.recentTurns));
-  const lines = [
-    "## Hub 路由上下文(结构化摘要, 无原文)",
-    `默认工作目标: ${state.defaultTarget ?? "未设置"}`,
-  ];
+  const count = Math.max(0, options.recentTurns);
+  const summaries = count ? state.summaries.slice(-count).reverse() : [];
+  const lines = ["## 微信近期对话(最新在前, 摘录仅作指代线索)"];
+  // 先保留最近问答和当前路由状态, 剩余空间按新到旧追加完整轮次.
+  const turns = summaries.map(entry => {
+    const status = `- ${entry.status}${entry.target ? ` -> ${entry.target}` : ""}`;
+    if (!entry.exchange) return status;
+    return status + "\n" + JSON.stringify({ 微信用户: entry.exchange.user, 微信回复: entry.exchange.assistant });
+  });
+  if (turns.length) lines.push(turns[0]);
   if (state.clarification) {
     lines.push(`未完成澄清: ${state.clarification.question}`);
     lines.push(`候选: ${state.clarification.candidates.join("、") || "无"}`);
   }
-  if (summaries.length > 0) {
-    lines.push("最近路由轮次:");
-    for (const entry of summaries) {
-      lines.push(`- ${entry.status}${entry.target ? ` -> ${entry.target}` : ""}`);
-    }
+  lines.push(`默认工作目标: ${state.defaultTarget ?? "未设置"}`);
+  let used = Buffer.byteLength(lines.join("\n"));
+  for (const turn of turns.slice(1)) {
+    used += 1 + Buffer.byteLength(turn);
+    if (used > options.maxHistoryTokens) break;
+    lines.push(turn);
   }
   // 保守按 UTF-8 字节数限制摘要, 包括澄清问题和候选标签.
   const budget = Math.max(0, options.maxHistoryTokens);

@@ -662,7 +662,7 @@ export class SmartRouterService {
       return { kind: "meta", reply: await this.handleModelIntent(text, routerSession.sessionId, modelIntent) };
     }
     await this.ensureOwner(routerSession);
-    const intentHint = classifyRouterIntent(text);
+    const intentHint = classifyRouterIntent(text, context);
     this.beginTurn(routerSession.sessionId, text, intentHint, turnId, originalMessage);
     try {
       const owner = await this.workerManager.getAvailableOwner?.(routerSession.sessionId);
@@ -710,7 +710,7 @@ export class SmartRouterService {
     if (completed.decision?.kind === "ask") {
       return { kind: "ask", decision: completed.decision };
     }
-    if (intentHint === "router_direct") {
+    if (intentHint === "router_direct" || (intentHint === "followup" && completed.routerToolUsed && reply.trim())) {
       return { kind: "meta", reply };
     }
     return { kind: "none", intentHint };
