@@ -79,6 +79,7 @@ export type NotificationSendResult =
  * 一条积压中的通知。
  */
 export interface BackloggedNotification {
+  review?: { reviewId: string; version: number };
   title?: string;
   text: string;
   source?: string;
@@ -116,6 +117,8 @@ export class NotificationService {
     private readonly tokenStore: ContextTokenStore,
     private readonly configStore: NotificationConfigStore,
     private readonly backlogFilePath?: string,
+    private readonly onSent?: (routeId: string, text: string, kind: "notice",
+      review?: BackloggedNotification["review"], source?: string) => Promise<void>,
   ) {}
 
   /**
@@ -167,6 +170,10 @@ export class NotificationService {
         restored.push({
           ...(typeof candidate.title === "string" ? { title: candidate.title } : {}),
           text: candidate.text,
+          ...(candidate.review && typeof candidate.review === "object" &&
+              "reviewId" in candidate.review && typeof candidate.review.reviewId === "string" &&
+              "version" in candidate.review && typeof candidate.review.version === "number"
+            ? { review: { reviewId: candidate.review.reviewId, version: candidate.review.version } } : {}),
           ...(typeof candidate.source === "string" ? { source: candidate.source } : {}),
           ...(typeof candidate.interactive === "boolean" ? { interactive: candidate.interactive } : {}),
           enqueuedAt: candidate.enqueuedAt,
@@ -223,7 +230,7 @@ export class NotificationService {
    * @param options 标题、正文与调用方标识。
    * @returns 发送结果。
    */
-  async notifyInteractive(options: { title?: string; text: string; source?: string }): Promise<NotificationSendResult> {
+  async notifyInteractive(options: Omit<BackloggedNotification, "enqueuedAt">): Promise<NotificationSendResult> {
     return this.notifyInternal(options, true);
   }
 
@@ -250,7 +257,7 @@ export class NotificationService {
       return this.handleStale(options, interactive);
     }
     try {
-      return await this.deliver(record, body);
+      return await this.deliver(record, body, [options]);
     } catch {
       return { kind: "failed", code: "notify_deliver_failed" };
     }
@@ -370,11 +377,11 @@ export class NotificationService {
       }
       const summaryMode = this.backlog.length > MAX_BACKLOG_REPLAY_COUNT;
       const batch = this.backlog.slice(0, MAX_BACKLOG_REPLAY_COUNT);
-        const body = summaryMode
+      const body = summaryMode
         ? composeBacklogSummary(batch, this.backlog.length)
         : batch.map((item) => composeNotificationBody(item, item.interactive ?? false)).join("\n\n---\n\n");
       try {
-        await this.deliver(record, body);
+        await this.deliver(record, body, summaryMode ? undefined : batch);
       } catch {
         break;
       }
@@ -399,9 +406,17 @@ export class NotificationService {
    * @returns 发送成功结果。
    * @throws {IlinkApiError} iLink 发送失败时抛出。
    */
-  private async deliver(record: ContextTokenRecord, body: string): Promise<{ kind: "sent"; clientId: string }> {
+  private async deliver(record: ContextTokenRecord, body: string,
+    items?: Omit<BackloggedNotification, "enqueuedAt">[]): Promise<{ kind: "sent"; clientId: string }> {
     const clientId = `piw-notify-${hashNotificationContent(body)}-${Date.now().toString(36)}`;
     await this.api.sendText(record.recipientId, body, record.contextToken, clientId);
+    // 传输成功后才记录. 历史写入失败不能把已发消息重新入队.
+    if (this.onSent) {
+      for (const item of items ?? [{ text: body }]) {
+        await this.onSent(record.recipientId, [item.title, item.text].filter(Boolean).join(" "), "notice",
+          item.review, item.source).catch(() => undefined);
+      }
+    }
     return { kind: "sent", clientId };
   }
 

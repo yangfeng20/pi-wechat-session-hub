@@ -32,6 +32,7 @@ import { RouterCoordinator } from "../router/router-coordinator.ts";
 import { SessionLifecycleService } from "./session-lifecycle-service.ts";
 import { SessionModelStore } from "../router/model-store.ts";
 import { SessionModelService } from "../router/session-model-service.ts";
+import { WechatHistory, previewContent } from "../router/wechat-history.ts";
 import { ReviewStore } from "../review/store.ts";
 import { ReviewService, formatPendingReviews } from "../review/service.ts";
 import type { ReviewRecord } from "../review/types.ts";
@@ -216,14 +217,10 @@ export class GatewayRuntime extends EventEmitter {
         workerManager: gatewayWorkerManager,
       });
       const routerStore = new RouterTurnStore(dataDirectory, lease);
-      const routerCoordinator = new RouterCoordinator({
-        smartRouter,
-        store: routerStore,
-        registry,
-        workerManager: gatewayWorkerManager,
-        configStore: options.configStore,
-        sessionLifecycle,
-      });
+      const routeRegistry = registry;
+      // smart 首轮可能还未绑定路由会话, 不能把未绑定的微信入口当作 direct 放行.
+      const history = new WechatHistory(routerStore, async () =>
+        (await routeRegistry.readSnapshot()).router.mode === "smart");
       const api = new IlinkApiClient({
         credentials,
         ...(options.fetcher ? { fetcher: options.fetcher } : {}),
@@ -235,6 +232,7 @@ export class GatewayRuntime extends EventEmitter {
         contextTokenStore,
         options.configStore,
         join(dataDirectory, "notification-backlog.json"),
+        history.sent.bind(history),
       );
       await notificationService.restoreBacklog().catch(() => undefined);
       const notificationIngress = new NotificationIngressServer(dataDirectory, notificationService);
@@ -244,6 +242,10 @@ export class GatewayRuntime extends EventEmitter {
         gatewayWorkerManager,
         (sessionId, message) => smartRouter.promptWithFallback(sessionId, message, undefined, false, false),
       );
+      const routerCoordinator = new RouterCoordinator({
+        smartRouter, store: routerStore, registry, workerManager: gatewayWorkerManager,
+        configStore: options.configStore, sessionLifecycle, reviews: reviewService,
+      });
       channel = new IlinkChannelAdapter(
         api,
         new IlinkCursorStore(join(dataDirectory, "ilink-sync.json"), lease),
@@ -263,8 +265,11 @@ export class GatewayRuntime extends EventEmitter {
         sessionLifecycle,
         reviewService,
         uiModeCapability: () => uiWorkerManager!.describeUiModeCapability(),
-        replySink: (routeId, messageId, reply, replyContext) =>
-          channel!.sendReply(routeId, messageId, reply, replyContext),
+        history,
+        replySink: async (routeId, messageId, reply, replyContext) => {
+          await channel!.sendReply(routeId, messageId, reply, replyContext);
+          await history.sent(routeId, reply, "reply").catch(() => undefined);
+        },
       });
       const runtime = new GatewayRuntime(
         config,
@@ -485,6 +490,19 @@ export class GatewayRuntime extends EventEmitter {
       }
       return { accepted: true, message: "恢复会话决策已记录, Hub 将在路由结束后恢复并切换默认目标。" };
     }
+    if (operation === "router_review_decide") {
+      const turnId = readRequiredString(payload, "turnId");
+      const decision = payload.decision;
+      if (decision !== "approve" && decision !== "request_changes" && decision !== "cancel" && decision !== "reject") {
+        throw new Error("未知审核动作.");
+      }
+      const version = payload.version;
+      if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 ||
+          !this.smartRouter.recordDecision(sourceSessionId, turnId, {
+            kind: "review", reviewId: readRequiredString(payload, "reviewId"), version, decision, turnId, createdAt: Date.now(),
+          })) throw new Error("审核版本不在本轮可见范围内, 或本轮已结束.");
+      return { accepted: true, message: "已记录审核意图, 由 Hub 复核后执行." };
+    }
     if (operation === "router_stop_session") {
       const turnId = readOptionalString(payload, "turnId");
       const sessionId = readRequiredString(payload, "sessionId");
@@ -555,6 +573,10 @@ export class GatewayRuntime extends EventEmitter {
       }
       return { accepted: true, message: "澄清问题已记录。" };
     }
+    const visible = this.smartRouter.visibleReviews(sourceSessionId);
+    if (visible && operation.startsWith("review_") && operation !== "review_list" && operation !== "review_get") {
+      throw new Error("路由轮次禁止直接写入审核记录.");
+    }
     if (operation === "review_request") {
       return this.reviewService.request({
         title: readRequiredString(payload, "title"),
@@ -575,12 +597,19 @@ export class GatewayRuntime extends EventEmitter {
     }
     if (operation === "review_list") {
       this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      if (visible) return { text: JSON.stringify(visible.map(({ content: _content, ...ref }) => ref)) };
       const records = await this.reviewService.listPending();
       return { records, text: formatPendingReviews(records) };
     }
     if (operation === "review_get") {
       this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
-      return this.reviewService.get(readRequiredString(payload, "reviewId"));
+      const id = readRequiredString(payload, "reviewId");
+      if (!visible) return this.reviewService.get(id);
+      const item = visible.find(entry => entry.reviewId === id);
+      if (!item) throw new Error("该审核不属于本轮.");
+      const record = await this.reviewService.get(id);
+      if (record.status !== "pending" || record.version !== item.version) throw new Error("审核已变化.");
+      return { ...item, summary: previewContent(record.summary ?? "", 120), content: previewContent(record.content, 4000) };
     }
     if (operation === "review_decide") {
       const decision = readRequiredString(payload, "decision");

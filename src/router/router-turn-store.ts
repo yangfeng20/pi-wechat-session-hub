@@ -1,3 +1,4 @@
+import type { WechatEvent } from "./wechat-history.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -54,6 +55,8 @@ export interface RouterAttemptRecord {
 
 /** 供 context 注入的有界结构化状态。 */
 export interface RouterContextState {
+  events?: WechatEvent[];
+  receipts?: WechatEvent[];
   summaries: RouterSummary[];
   defaultTarget?: string;
   clarification?: { routeId?: string; question: string; candidates: string[]; createdAt: string };
@@ -134,6 +137,8 @@ export class RouterTurnStore {
         schemaVersion: 1,
         attempts: parsed.attempts as Record<string, RouterAttemptRecord>,
         context: {
+          ...(Array.isArray(context.events) ? { events: context.events } : {}),
+          ...(Array.isArray(context.receipts) ? { receipts: context.receipts } : {}),
           ...(Array.isArray(context.summaries) ? { summaries: context.summaries } : { summaries: [] }),
           ...(typeof context.defaultTarget === "string" ? { defaultTarget: context.defaultTarget } : {}),
           ...(isRecord(context.clarification)

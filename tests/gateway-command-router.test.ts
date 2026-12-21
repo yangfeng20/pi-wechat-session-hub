@@ -1654,7 +1654,7 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
     assert.equal((await reviewStore.read()).records[second.reviewId].status, "pending");
     assert.equal(prompts.length, 1);
 
-    const businessInputs = ["通过日志排查模型报错", "修改代码并运行测试", "补充模型选择说明", "取消本地定时器"];
+    const businessInputs = ["修改一下吧，年度工作梳理不要提。然后还有ma的一个需求，目前是在开发中。", "通过日志排查模型报错", "修改代码并运行测试", "补充模型选择说明", "取消本地定时器"];
     for (const [i, text] of businessInputs.entries()) {
       await router.receive({ messageId: "rv-ordinary-" + i, senderId: "wx-reviewer", text });
       assert.equal(prompts.at(-1), text);

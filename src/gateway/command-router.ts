@@ -29,6 +29,7 @@ import {
   SessionLifecycleError,
 } from "./session-lifecycle.ts";
 import { SessionLifecycleService } from "./session-lifecycle-service.ts";
+import type { WechatHistory } from "../router/wechat-history.ts";
 import { ReviewService, formatPendingReviews, matchReview, parseReviewDecision, reviewSelector } from "../review/service.ts";
 import { ReviewStoreError } from "../review/store.ts";
 import {
@@ -119,6 +120,7 @@ export class GatewayCommandRouter {
   private readonly routerCoordinator?: RouterCoordinator;
   private readonly sessionLifecycle: SessionLifecycleService;
   private readonly reviewService?: ReviewService;
+  private readonly history?: WechatHistory;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
   private readonly longRunningNoticeMs: number;
 
@@ -141,6 +143,7 @@ export class GatewayCommandRouter {
     routerCoordinator?: RouterCoordinator;
     sessionLifecycle?: SessionLifecycleService;
     reviewService?: ReviewService;
+    history?: WechatHistory;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
     longRunningNoticeMs?: number;
   }) {
@@ -162,6 +165,7 @@ export class GatewayCommandRouter {
       workerManager: options.workerManager,
     });
     this.reviewService = options.reviewService;
+    this.history = options.history;
     this.uiModeCapability = options.uiModeCapability;
     this.longRunningNoticeMs = options.longRunningNoticeMs ?? LONG_RUNNING_NOTICE_MS;
     this.queue.setSkippedNotifier((routeId, item) =>
@@ -365,6 +369,7 @@ export class GatewayCommandRouter {
         ...(this.replySink ? {} : { reply }),
       };
     }
+    await this.history?.received(routeId, message.text, message.messageId, new Date().toISOString()).catch(() => undefined);
     let reply: string;
     try {
       reply = await this.processCommand(routeId, command, config, message.messageId);
@@ -394,7 +399,7 @@ export class GatewayCommandRouter {
    * @param text queue 原文。
    * @returns 审核回复文本; 非审核消息返回 undefined。
    */
-  private async handleReviewInbound(receivedAt: string, text: string): Promise<string | undefined> {
+  private async handleReviewInbound(routeId: string, receivedAt: string, text: string): Promise<string | undefined> {
     if (!this.reviewService) {
       return undefined;
     }
@@ -419,9 +424,16 @@ export class GatewayCommandRouter {
       return "当前没有待审核内容, 该审核回复未被处理, 也未发送给业务会话。";
     }
     if (!target) {
+      if (this.history) {
+        const permitted = await Promise.all(pending.map(row => this.history!.permits(routeId, row, receivedAt)));
+        if (permitted.includes(false)) return "无法唯一确认本入口的待审核版本, 请指定审核标题. 未执行.";
+      }
       return `${formatPendingReviews(pending)}\n\n请补充标题或序号以明确目标; 未明确时不会执行审核, 也不会转交业务。`;
     }
     try {
+      if (this.history && !await this.history.permits(routeId, target, receivedAt)) {
+        return "无法核实本次审核通知已送达, 请由来源会话重新发送待审版本. 本次未执行.";
+      }
       const { record: updated, claimed } = await this.reviewService.decideOnce(
         target.reviewId,
         decision.decision,
@@ -1167,7 +1179,7 @@ export class GatewayCommandRouter {
    * @param messageId durable queue 消息 ID。
    * @returns Pi assistant 回复。
    */
-  private async handlePrompt(routeId: string, text: string, messageId?: string): Promise<string> {
+  private async handlePrompt(routeId: string, text: string, messageId?: string, receivedAt?: string): Promise<string> {
     const snapshot = await this.registry.readSnapshot();
     const binding = Object.hasOwn(snapshot.routes, routeId)
       ? snapshot.routes[routeId]
@@ -1177,7 +1189,7 @@ export class GatewayCommandRouter {
         return "路由入口未就绪, 未投递消息。请用 /router on 恢复。";
       }
       if (!this.routerCoordinator || !messageId) return "缺少路由协调器或消息标识, 未投递消息。";
-      return this.routerCoordinator.coordinate({ routeId, messageId, text });
+      return this.routerCoordinator.coordinate({ routeId, messageId, text, receivedAt });
     }
     if (!binding) {
       return "当前没有活动会话。请先使用 /new --project <alias> 创建后台会话, 再用 /resume <索引> 切换。";
@@ -1329,7 +1341,8 @@ export class GatewayCommandRouter {
     item: DurableQueueItem,
     config: ManagerConfiguration,
   ): Promise<string> {
-    const reviewReply = await this.handleReviewInbound(item.receivedAt, item.text);
+    await this.history?.received(routeId, item.text, item.messageId, item.receivedAt).catch(() => undefined);
+    const reviewReply = await this.handleReviewInbound(routeId, item.receivedAt, item.text);
     if (reviewReply !== undefined) {
       return reviewReply;
     }
@@ -1342,7 +1355,7 @@ export class GatewayCommandRouter {
       }
       throw error;
     }
-    return this.processCommand(routeId, command, config, item.messageId);
+    return this.processCommand(routeId, command, config, item.messageId, item.receivedAt);
   }
 
   /**
@@ -1358,6 +1371,7 @@ export class GatewayCommandRouter {
     command: ReturnType<typeof parseGatewayCommand>,
     config: ManagerConfiguration,
     messageId?: string,
+    receivedAt?: string,
   ): Promise<string> {
     try {
       switch (command.kind) {
@@ -1426,7 +1440,7 @@ export class GatewayCommandRouter {
         case "retry":
           return "`/retry` 需要由 queue 控制面直接处理, 不能作为普通 FIFO 消息执行。";
         case "prompt":
-          return await this.handlePrompt(routeId, command.text, messageId);
+          return await this.handlePrompt(routeId, command.text, messageId, receivedAt);
       }
     } catch (error) {
       if (

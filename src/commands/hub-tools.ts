@@ -251,6 +251,22 @@ export function registerHubTools(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "router_review_decide",
+    label: "回复微信审核",
+    description: "仅提交本轮微信用户对已送达审核版本的明确决定. 修改意见由 Hub 使用用户原文, 歧义时先澄清.",
+    parameters: Type.Object({
+      reviewId: Type.String(),
+      version: Type.Integer({ minimum: 1 }),
+      decision: Type.Union([Type.Literal("request_changes"), Type.Literal("approve"), Type.Literal("cancel"), Type.Literal("reject")]),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        ...params, operation: "router_review_decide", turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+  pi.registerTool({
     name: "router_stop_session",
     label: "关闭工作会话",
     description: "智能路由专用: 关闭指定工作会话的全部前后台实例。会话忙碌时普通关闭会被拒绝; 只有用户明确要求强制关闭时才传 force=true。",
@@ -372,6 +388,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     "review_list",
     "review_get",
     "router_dispatch",
+    "router_review_decide",
     "router_ask_user",
     "router_create_session",
     "router_resume_session",

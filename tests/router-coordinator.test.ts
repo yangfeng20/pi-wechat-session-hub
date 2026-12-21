@@ -3,6 +3,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { ReviewService } from "../src/review/service.ts";
+import { ReviewStore } from "../src/review/store.ts";
+import { WechatHistory } from "../src/router/wechat-history.ts";
+import { buildRouterTurnEnvelope } from "../src/router/intent-router.ts";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
 import type { RouterEnvelopeContext } from "../src/router/intent-router.ts";
 import { readRecentTopics } from "../src/router/session-topics.ts";
@@ -46,10 +50,14 @@ interface EnvironmentOptions {
   busyOnce?: boolean;
   modelPending?: boolean;
   sessionLifecycle?: Partial<SessionLifecycleService>;
+  review?: boolean;
 }
 
 interface Environment {
   coordinator: RouterCoordinator;
+  history: WechatHistory;
+  reviews: ReviewService;
+  continued: string[];
   store: RouterTurnStore;
   directory: string;
   targetPrompts: Array<{ sessionId: string; message: string; instanceId?: string }>;
@@ -143,7 +151,17 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
       return { instanceId: `i-${sessionId}`, sessionId, state: "idle" };
     },
   };
+  const history = new WechatHistory(store);
+  const continued: string[] = [];
+  const reviews = new ReviewService(new ReviewStore(directory, lease), {
+    notifyInteractive: async (notice: { text: string; review?: { reviewId: string; version: number } }) =>
+      history.sent("wx", notice.text, "notice", notice.review),
+  } as never, { resume: async () => undefined } as never, async (id, message) => {
+    continued.push(id + ":" + message);
+    return "收到";
+  });
   const deps = {
+    ...(options.review ? { reviews } : {}),
     smartRouter: fakeService as unknown as SmartRouterService,
     store,
     registry: registry as never,
@@ -152,7 +170,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     ...(options.sessionLifecycle ? { sessionLifecycle: options.sessionLifecycle as SessionLifecycleService } : {}),
   };
   return {
-    coordinator: new RouterCoordinator(deps),
+    coordinator: new RouterCoordinator(deps), history, reviews, continued,
     store,
     directory,
     targetPrompts,
@@ -177,6 +195,91 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     },
   };
 }
+
+const correction = "修改一下吧，年度工作梳理不要提。然后还有ma的一个需求，目前是在开发中。";
+
+async function reviewFixture(t: TestContext) {
+  const env = await createEnvironment(t, { review: true, plan: dispatch("shortlink", correction) });
+  const input = { title: "工作报告", category: "test", sourceSessionId: "daily", content: "第一条\n年度工作梳理\n第三条",
+    continuation: { onChangesRequestedPrompt: "更新当前版本", onApprovePrompt: "仅回执" } };
+  const row = await env.reviews.request(input);
+  const plan = (decision: "approve" | "request_changes" = "request_changes") => env.setPlan({
+    kind: "review", decision: { kind: "review", reviewId: row.reviewId, version: 1, decision, turnId: "turn", createdAt: 1 },
+  });
+  return { ...env, row, plan, input };
+}
+
+test("微信审核通知重启后可见, 即使模型误派或保存候选也不能让修改意见进入工作会话", async t => {
+  const env = await reviewFixture(t);
+  const router = env.createCoordinator();
+  for (const text of [correction, "第二条删了吧", "MA 那个还没开发完", "帮我改一下", "先不发了"]) {
+    assert.match(await router.coordinate({ routeId: "wx", messageId: text, text }), /审核/);
+  }
+  const prompt = buildRouterTurnEnvelope("t", correction, "business", env.contexts[0]);
+  assert.match(prompt, /年度工作梳理.*第三条/);
+  assert.match(prompt, /工作报告/);
+  assert.doesNotMatch(prompt, /更新当前版本/);
+  assert.equal(env.targetPrompts.length, 0);
+  assert.equal(env.continued.length, 0);
+  env.setPlan(dispatch("shortlink", "继续排查"));
+  await router.coordinate({ routeId: "wx", messageId: "task", text: "让短链那个会话继续排查" });
+  assert.equal(env.targetPrompts.length, 1);
+  assert.equal((await env.reviews.get(env.row.reviewId)).status, "pending");
+});
+
+test("自然语言修改只续接审核来源一次, 即使消息重复或其他路由猜到编号", async t => {
+  const env = await reviewFixture(t);
+  env.plan();
+  const input = { routeId: "wx", messageId: "revise", text: correction };
+  await env.coordinator.coordinate({ ...input, routeId: "other" });
+  assert.equal(env.continued.length, 0);
+  assert.doesNotMatch(JSON.stringify(env.contexts[0]), /年度工作梳理/);
+  await env.coordinator.coordinate(input);
+  await env.createCoordinator().coordinate(input);
+  assert.equal(env.continued.length, 1);
+  assert.ok(env.continued[0].startsWith("daily:") && env.continued[0].includes(correction));
+  assert.equal(env.targetPrompts.length, 0);
+});
+
+test("审批须有明确授权, 拒绝猜测、旧版本、多单歧义和过早回复", async t => {
+  const env = await reviewFixture(t);
+  env.plan("approve");
+  for (const text of ["没问题", "先不发了", "通过日志排查", "可以发吗", "第二条删掉", "先改再发"]) {
+    await env.coordinator.coordinate({ routeId: "wx", messageId: text, text });
+  }
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "early", text: "没问题, 发吧", receivedAt: "2020-01-01" });
+  assert.equal(env.continued.length, 0);
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "yes", text: "没问题, 发吧" });
+  assert.equal(env.continued.length, 1);
+  const more = await reviewFixture(t);
+  more.plan("approve");
+  await more.reviews.request({ ...more.input, title: "另一份" });
+  await more.coordinator.coordinate({ routeId: "wx", messageId: "ambiguous", text: "没问题, 发吧" });
+  await more.reviews.update(more.row.reviewId, "新内容");
+  await more.coordinator.coordinate({ routeId: "wx", messageId: "changed", text: "通过 工作报告" });
+  assert.equal(more.continued.length, 0);
+});
+
+test("主动通知、回复和用户原话同一时间线, 过滤凭证、其他入口及当前输入, 插入新话题后不凭短句批准", async t => {
+  const env = await reviewFixture(t);
+  await env.history.received("wx", "查询进度", "p", new Date().toISOString());
+  await env.history.sent("wx", "检查完成", "reply");
+  await env.history.sent("other", "另一个入口的通知", "notice");
+  await env.history.sent("wx", "API_KEY: 机密值", "notice");
+  await env.history.sent("wx", "另一项任务待确认", "notice");
+  await env.history.received("wx", "没问题, 发吧", "q", new Date().toISOString());
+  env.plan("approve");
+  await env.createCoordinator().coordinate({ routeId: "wx", messageId: "q", text: "没问题, 发吧" });
+  const timeline = env.contexts[0].timeline!.join(" ");
+  assert.match(timeline, /另一项任务待确认.*检查完成.*查询进度.*工作报告/);
+  assert.doesNotMatch(timeline, /另一个入口|机密值|没问题/);
+  assert.equal(env.continued.length, 0);
+  const direct = new WechatHistory(env.store, async () => false);
+  const count = (await env.store.read()).context.events!.length;
+  await direct.sent("wx", "direct 消息", "notice");
+  assert.equal((await env.store.read()).context.events!.length, count);
+  assert.equal(await direct.permits("wx", { reviewId: "old", version: 8 }, new Date().toISOString()), true);
+});
 
 function dispatch(sessionId: string, message: string): RouterPlan {
   return { kind: "dispatch", intentHint: "business", decision: { kind: "dispatch", sessionId, message, turnId: "turn", createdAt: 1 } };

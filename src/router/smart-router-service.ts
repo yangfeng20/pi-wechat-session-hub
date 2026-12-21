@@ -41,6 +41,7 @@ export const ROUTER_TURN_TTL_MS = 5 * 60 * 1000;
 
 /** 协调器从路由轮次得到的结构化计划。 */
 export type RouterPlan = { notice?: string } & (
+  | { kind: "review"; decision: Extract<RouterDecision, { kind: "review" }> }
   | { kind: "dispatch"; decision: Extract<RouterDecision, { kind: "dispatch" }>; intentHint: RouterIntentHint }
   | { kind: "ask"; decision: Extract<RouterDecision, { kind: "ask" }> }
   | { kind: "create"; decision: Extract<RouterDecision, { kind: "create" }> }
@@ -616,7 +617,11 @@ export class SmartRouterService {
     }
     if (decision.turnId !== turnId) return false;
     let normalized: RouterDecision;
-    if (decision.kind === "dispatch") {
+    if (decision.kind === "review") {
+      if (!turn.reviews?.some(item => item.reviewId === decision.reviewId && item.version === decision.version) ||
+          !["approve", "request_changes", "cancel", "reject"].includes(decision.decision)) return false;
+      normalized = decision;
+    } else if (decision.kind === "dispatch") {
       if (
         typeof decision.message !== "string" || !decision.message.trim() ||
         typeof decision.sessionId !== "string" ||
@@ -753,7 +758,8 @@ export class SmartRouterService {
     }
     await this.ensureOwner(routerSession);
     const intentHint = classifyRouterIntent(text, context);
-    this.beginTurn(routerSession.sessionId, text, intentHint, turnId, originalMessage);
+    const active = this.beginTurn(routerSession.sessionId, text, intentHint, turnId, originalMessage);
+    active.reviews = context?.reviews ?? [];
     try {
       const owner = await this.workerManager.getAvailableOwner?.(routerSession.sessionId);
       const reply = await this.promptWithFallback(
@@ -801,6 +807,11 @@ export class SmartRouterService {
   }
 
   /** 近期话题仅供尚未决策的有效路由轮次读取. */
+  /** 受控轮次只可查询同一微信入口已送达的审核版本. */
+  visibleReviews(source?: string) {
+    return source ? this.activeTurns.get(source)?.reviews : undefined;
+  }
+
   canReadTopics(source: string | undefined, turnId: string | undefined, candidate: string, active: boolean): boolean {
     const turn = source && this.activeTurns.get(source);
     if (!turn || !turnId || turn.turnId !== turnId || candidate === source || turn.decision ||
@@ -995,6 +1006,8 @@ function toDecisionPlan(decision: RouterDecision, intentHint: RouterIntentHint):
   switch (decision.kind) {
     case "dispatch":
       return { kind: "dispatch", decision, intentHint };
+    case "review":
+      return { kind: "review", decision };
     case "ask":
       return { kind: "ask", decision };
     case "create":

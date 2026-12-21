@@ -164,6 +164,31 @@ test("从未收到过微信消息时无 token 可用, 按 queue 策略积压", a
   }
 });
 
+test("审核通知仅在发送成功后记录, 重启补发保留版本, 失败不得伪造送达", async () => {
+  const directory = await createTemporaryDirectory();
+  try {
+    const store = new ContextTokenStore(directory);
+    const file = join(directory, "notifications.json");
+    const events: unknown[] = [];
+    const observe = async (route: string, text: string, kind: string, review?: unknown) => {
+      events.push({ route, text, kind, review });
+    };
+    const review = { reviewId: "test", version: 3 };
+    const first = new NotificationService(createFakeApi() as never, store, createFakeConfigStore(), file, observe);
+    assert.equal((await first.notifyInteractive({ text: "第三版", review })).kind, "queued");
+    assert.equal(events.length, 0);
+    const second = new NotificationService(createFakeApi() as never, store, createFakeConfigStore(), file, observe);
+    await second.restoreBacklog();
+    await second.renew({ recipientId: "wx", contextToken: "local" });
+    assert.deepEqual(events, [{ route: "wx", text: "第三版", kind: "notice", review }]);
+    const failed = new NotificationService(createFakeApi({ failNext: 1 }) as never, store, createFakeConfigStore(), file, observe);
+    assert.equal((await failed.notifyInteractive({ text: "第四版", review: { ...review, version: 4 } })).kind, "failed");
+    assert.equal(events.length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("续命后补发积压通知并清空队列", async () => {
   const directory = await createTemporaryDirectory();
   try {

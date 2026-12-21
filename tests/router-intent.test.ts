@@ -229,6 +229,20 @@ test("紧接微信列表查询的短句可重新查状态并直接回复, 不能
   assert.equal(classifyRouterIntent("现在呢", { summaries: [{ status: "meta" }] }), "business");
 });
 
+test("审核决策只能引用本轮可见审核版本, 不能重复或跨轮决定", async () => {
+  const review = { reviewId: "r1", version: 2, title: "方案" };
+  const decision = { ...review, kind: "review" as const, decision: "request_changes" as const, turnId: "rt", createdAt: 1 };
+  const { service } = createDecisionService(async (_, current) => {
+    assert.equal(current.recordDecision("router-1", "rt", { ...decision, version: 1 }), false);
+    assert.equal(current.recordDecision("router-1", "rt", { ...decision, reviewId: "r2" }), false);
+    assert.equal(current.recordDecision("router-1", "rt", decision), true);
+    assert.equal(current.recordDecision("router-1", "rt", decision), false);
+    return "已记录";
+  });
+  assert.equal((await service.planRouterTurn("第二项删掉", "rt", "第二项删掉", { summaries: [], reviews: [review] })).kind, "review");
+  assert.equal(service.recordDecision("router-1", "rt", decision), false);
+});
+
 test("业务问题无决策时返回 none, 不采信模型自己回答", async () => {
   const { service } = createDecisionService(async () => "模型自己分析出的业务答案");
   const plan = await service.planRouterTurn("继续排查短链问题", "turn-3", "继续排查短链问题");

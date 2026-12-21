@@ -51,6 +51,7 @@ export function parseRouterTurnId(prompt: string): string | undefined {
 
 /** 受控路由轮次允许提交并终止本轮的结构化决策工具. */
 const ROUTER_DECISION_TOOLS = new Set([
+  "router_review_decide",
   "router_dispatch",
   "router_ask_user",
   "router_create_session",
@@ -94,7 +95,7 @@ export function buildRouterContextText(
   const summaries = count ? state.summaries.slice(-count).reverse() : [];
   const lines = ["## 微信近期对话(最新在前, 摘录仅作指代线索)"];
   // 先保留最近问答和当前路由状态, 剩余空间按新到旧追加完整轮次.
-  const turns = summaries.map(entry => {
+  const turns = state.timeline?.length ? state.timeline : summaries.map(entry => {
     const status = `- ${entry.status}${entry.target ? ` -> ${entry.target}` : ""}`;
     if (!entry.exchange) return status;
     return status + "\n" + JSON.stringify({ 微信用户: entry.exchange.user, 微信回复: entry.exchange.assistant });

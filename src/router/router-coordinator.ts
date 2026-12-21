@@ -1,4 +1,6 @@
 import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
+import type { ReviewService } from "../review/service.ts";
+import { applyReview, explicitWork, previewContent, REVIEW_CLARIFY } from "./wechat-history.ts";
 import { randomUUID } from "node:crypto";
 import type { ConfigurationStore } from "../config/store.ts";
 import { ProjectServiceError } from "../projects/project-service.ts";
@@ -40,6 +42,7 @@ function summarizeExchange(userText: string, reply?: string, label?: string) {
 
 /** 一次协调输入, 来自 durable queue 的 routeId 与 messageId。 */
 export interface RouterCoordinateInput {
+  receivedAt?: string;
   routeId: string;
   messageId: string;
   text: string;
@@ -66,6 +69,7 @@ export class RouterCoordinator {
     workerManager: GatewayWorkerService;
     configStore: ConfigurationStore;
     sessionLifecycle?: SessionLifecycleService;
+    reviews?: ReviewService;
   }) {}
 
   /**
@@ -113,12 +117,15 @@ export class RouterCoordinator {
       return this.replayReply(previous);
     }
 
+    const receivedAt = input.receivedAt ?? new Date().toISOString();
+    const context = await this.buildContext(input.routeId, input.messageId, receivedAt);
     const managedDefault = await this.tryDefaultManagement(input.text);
     if (managedDefault) {
       return managedDefault;
     }
 
     const clarificationReply = await this.matchClarification(input.routeId, input.text);
+    if (clarificationReply && context.reviewGuard) return REVIEW_CLARIFY;
     if (clarificationReply) {
       const replyKey = RouterTurnStore.keyFor(input.routeId, input.messageId);
       const attempt = await store.recordAttempt({
@@ -152,7 +159,6 @@ export class RouterCoordinator {
     });
     if (!attempt.created) return this.replayReply(attempt.record);
 
-    const context = await this.buildContext(input.routeId);
     let plan: RouterPlan;
     try {
       plan = await this.options.smartRouter.planRouterTurn(input.text, turnId, input.text, context);
@@ -162,6 +168,34 @@ export class RouterCoordinator {
       return reason;
     }
 
+    if (plan.kind === "review") {
+      let reply = REVIEW_CLARIFY;
+      if (this.options.reviews) {
+        try {
+          reply = await applyReview(this.options.reviews, plan.decision, input.text, context.reviews ?? [], receivedAt, context.focusedReview);
+        } catch {
+          reply = "审核结果未确认, 请查询审核状态. 未转交其他会话, 不自动重试.";
+        }
+      }
+      await this.finish(key, "delivered", undefined, undefined, input.text, "meta", reply);
+      return reply;
+    }
+    if (context.reviewGuard && plan.kind !== "meta") {
+      const decision = plan.kind === "none" ? undefined : plan.decision;
+      const target = decision && "sessionId" in decision && decision.sessionId
+        ? (await this.options.registry.readSnapshot()).sessions[decision.sessionId] : undefined;
+      const newSession = decision?.kind === "create" && /^(?:请|帮我)?(?:创建|新建|开)(?:一个|个)?(?:前台|后台)?会话/u.test(input.text.trim());
+      if (!newSession && !explicitWork(input.text, target)) {
+        if (context.unshownReviews && !context.reviews?.length) {
+          const notice = "有待审核记录, 但无法核实通知版本. 请由来源会话重新通知, 或明确指定工作会话. 未转交业务.";
+          await this.finish(key, "failed", undefined, "缺少审核送达记录", input.text, "failed", notice);
+          return notice;
+        }
+        const reply = decision?.kind === "ask" && !decision.message ? decision.question : REVIEW_CLARIFY;
+        await this.finish(key, "failed", undefined, "待审核回复需确认", input.text, "failed", reply);
+        return reply;
+      }
+    }
     const result = await this.applyPlan(input, key, turnId, plan);
     return plan.notice ? plan.notice + "\n" + result : result;
   }
@@ -184,7 +218,7 @@ export class RouterCoordinator {
   }
 
   /** 执行一份已锁定的路由决策, 结果与模型切换通知分开生成. */
-  private async applyPlan(input: RouterCoordinateInput, key: string, turnId: string, plan: RouterPlan): Promise<string> {
+  private async applyPlan(input: RouterCoordinateInput, key: string, turnId: string, plan: Exclude<RouterPlan, { kind: "review" }>): Promise<string> {
     if (plan.kind === "meta") {
       await this.finish(key, "delivered", undefined, undefined, input.text, "meta", plan.reply);
       return plan.reply;
@@ -487,7 +521,7 @@ export class RouterCoordinator {
    *
    * @returns 路由上下文。
    */
-  private async buildContext(routeId: string): Promise<RouterEnvelopeContext> {
+  private async buildContext(routeId: string, messageId: string, receivedAt: string): Promise<RouterEnvelopeContext> {
     const { configStore, store } = this.options;
     const { config } = await configStore.load();
     const options = config.routing.context;
@@ -495,7 +529,31 @@ export class RouterCoordinator {
     const snapshot = await store.read();
     const state = snapshot.context;
     const current = await this.options.smartRouter.getDefaultTarget();
+    const pending = await this.options.reviews?.listPending() ?? [];
+    const visible = (state.receipts ?? []).filter(e => e.routeId === routeId && Date.parse(e.at) <= Date.parse(receivedAt))
+      .reverse().flatMap(e => pending.filter(r => r.reviewId === e.review?.reviewId && r.version === e.review.version &&
+        r.status === "pending" && !r.decision && Date.parse(r.updatedAt) <= Date.parse(receivedAt)));
+    const sessions = visible.length ? (await this.options.registry.readSnapshot()).sessions : {};
+    const reviews = visible.map((row, index) => ({
+      reviewId: row.reviewId, version: row.version, title: previewContent(row.title, 64),
+      subject: previewContent(row.subject ?? "", 48),
+      source: sessions[row.sourceSessionId] ? formatSession(sessions[row.sourceSessionId]) : undefined,
+      ...(index === 0 ? { content: previewContent(row.content), summary: previewContent(row.summary ?? "", 120) } : {}),
+    }));
+    const events = (state.events ?? []).filter(e => e.routeId === routeId && e.messageId !== messageId &&
+      Date.parse(e.at) <= Date.parse(receivedAt)).slice(-Math.min(10, recentTurns * 2)).reverse();
+    const latest = events.find(e => e.kind !== "user");
+    const focusedReview = latest?.review?.reviewId ?? (latest?.kind === "reply"
+      ? reviews.find(r => r.title && latest.text.includes(r.title) && /审核|修改意见|新版本/u.test(latest.text))?.reviewId
+      : undefined);
+    const timeline = events.map(e => {
+        const linked = reviews.find(r => r.reviewId === e.review?.reviewId && r.version === e.review?.version);
+        const role = { user: "微信用户", reply: "微信回复", notice: "主动通知", review: "审核通知" }[e.kind];
+        return JSON.stringify({ at: e.at, [role]: e.review ? (linked ? linked.title + " v" + linked.version + " 待回复" : "旧版或已处理") : e.text,
+          source: linked?.source ?? e.source });
+      });
     return {
+      timeline, reviews, focusedReview, reviewGuard: pending.length > 0, unshownReviews: pending.length > reviews.length,
       summaries: state.summaries.filter(entry => entry.routeId === routeId).slice(-recentTurns),
       defaultTarget: current && formatSession(current),
       clarification: state.clarification?.routeId === routeId && !isClarificationExpired(state.clarification)

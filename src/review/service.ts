@@ -290,6 +290,7 @@ export class ReviewService {
       title: `${record.title}待审核`,
       text: lines.join("\n\n"),
       source: `review:${record.category}`,
+      review: { reviewId: record.reviewId, version: record.version },
     });
   }
 }
