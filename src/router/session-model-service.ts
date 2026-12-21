@@ -179,16 +179,19 @@ export class SessionModelService {
     }
     const inspected = await this.inspectSafe(targetSessionId, instanceId);
     const record = await this.ensureRecord(targetSessionId, inspected?.current);
-    const current = inspected?.current ?? record.current;
+    const current = inspected?.current;
+    const verified = current && record.currentVerified && modelsEqual(record.current, current);
     const defaultModel = await this.resolveDefaultModel(targetSessionId, record);
     const lines = [
       `**模型状态** · ${await this.label(targetSessionId)}`,
-      `当前模型: ${current ? formatModel(current) : "未知"}${record.currentVerified ? "（已由真实回复确认）" : "（等待本轮真实回复确认）"}`,
+      `当前模型: ${current ? formatModel(current) : "未知"}${!current ? "(Pi 读取失败)" : verified ? "（已由真实回复确认）" : "（等待本轮真实回复确认）"}`,
       `上一个模型: ${record.previous ? formatModel(record.previous) : "无"}`,
       `已知可用兜底: ${record.verifiedFallback ? formatModel(record.verifiedFallback) : "无"}`,
       `默认模型: ${defaultModel ? formatModel(defaultModel) : "未配置, 沿用 Pi 设置"}`,
     ];
-    if (inspected?.current && record.current && !modelsEqual(inspected.current, record.current)) {
+    if (!current && record.current) {
+      lines.push(`Hub 上次记录: ${formatModel(record.current)}, 不是实时状态。`);
+    } else if (inspected?.current && record.current && !modelsEqual(inspected.current, record.current)) {
       lines.push(`Hub 上次记录: ${formatModel(record.current)}。当前以 Pi 实测为准。`);
     }
     if (record.pending) {

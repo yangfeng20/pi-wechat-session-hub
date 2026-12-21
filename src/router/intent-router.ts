@@ -60,7 +60,7 @@ export function classifyRouterIntent(text: string): RouterIntentHint {
   if (!normalized) {
     return "business";
   }
-  if (/(?:修复|排查|实现|开发|代码|需求|单测|重构|故障|异常|报错|测试|分析|继续处理|继续查)/u.test(normalized)) return "business";
+  if (/(?:推送|提交代码|合并分支|git\s+push|修复|排查|实现|开发|代码|需求|单测|重构|故障|异常|报错|测试|分析|继续处理|继续查)/u.test(normalized)) return "business";
   const directPatterns = [
     /有哪些.*会话/,
     /活跃会话/,

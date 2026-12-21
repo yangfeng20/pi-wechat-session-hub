@@ -96,7 +96,7 @@ export function classifyModelMessage(text: string): ModelIntent {
     return { kind: "none" };
   }
 
-  if (/^(?:请|帮我)?(?:路由|当前工作|当前|现在|目前|#\d+|[^，。！？?]{1,24}会话).{0,6}(?:用的?|是)(?:什么|哪个|啥)模型[呢吗？?。]*$/u.test(raw)) {
+  if (/^(?:请|帮我)?(?:路由|当前工作|当前|现在|目前|#\d+|[^，。！？?]{1,24}会话).{0,6}(?:用的?|是)(?:什么|哪个|那个|啥)模型[呢吗？?。]*$/u.test(raw)) {
     return { kind: "status" };
   }
   if (DOUBT_PATTERN.test(raw) || /[\r\n]|帮我(?:查|看|写|分析)|排查一下|生效了吗|是否|日志|代码|写个|功能|支持|测试用例|例子|举个|示例/u.test(raw)) {

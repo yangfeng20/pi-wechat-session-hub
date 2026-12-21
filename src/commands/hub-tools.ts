@@ -259,19 +259,21 @@ export function registerHubTools(pi: ExtensionAPI): void {
     currentTurnId = undefined;
   });
 
+  const decisionTools = new Set(["router_status", "router_list_sessions", "review_list", "review_get", "router_dispatch", "router_ask_user"]);
+
+  // 只裁剪本次请求, 不修改 Pi 会话持久工具集. 兼容嵌套和扁平工具定义.
+  pi.on("before_provider_request", (event) => {
+    const payload = event.payload;
+    if (!routerTurnActive || !payload || typeof payload !== "object" || !("tools" in payload) || !Array.isArray(payload.tools)) return;
+    return {
+      ...payload,
+      tools: payload.tools.filter(tool => decisionTools.has(tool?.function?.name ?? tool?.name)),
+    };
+  });
+
   pi.on("tool_call", async (event) => {
     if (!routerTurnActive) return;
-    if (
-      event.toolName === "router_status" ||
-      event.toolName === "router_list_sessions" ||
-      event.toolName === "review_list" ||
-      event.toolName === "review_get"
-    ) {
-      return;
-    }
-    if (event.toolName === "router_dispatch" || event.toolName === "router_ask_user") {
-      return;
-    }
+    if (decisionTools.has(event.toolName)) return;
     return {
       block: true,
       reason: "当前是 Hub 路由决策轮次, 禁止执行业务、审核写或切换等副作用。只能提交 router_dispatch / router_ask_user 决策, 或用只读路由工具回答 Hub 元问题。",

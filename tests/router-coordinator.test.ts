@@ -162,6 +162,32 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   };
 }
 
+test("微信点名工作会话优先于路由入口和默认目标, 重放不再投递", async (t) => {
+  const env = await createEnvironment(t, {
+    sessions: [session("router", 488, "智能路由"), session("shortlink", 492, "微信智能路由+日报"), session("daily", 485, "默认")],
+    defaultTarget: "daily",
+    plan: { kind: "meta", reply: "错误的入口回答" },
+  });
+  const input = { routeId: "wx", messageId: "push", text: "微信智能路由会话，推送到github吧。" };
+  await env.coordinator.coordinate(input);
+  await env.coordinator.coordinate(input);
+  assert.equal(env.targetPrompts.length, 1);
+  assert.equal(env.targetPrompts[0].sessionId, "shortlink");
+  assert.equal(env.targetPrompts[0].message, input.text);
+});
+
+test("点名业务会话存在多个同前缀候选或无匹配时不能误投", async (t) => {
+  const env = await createEnvironment(t, {
+    sessions: [session("router", 488, "智能路由"), session("shortlink", 492, "微信智能路由+日报"), session("daily", 485, "微信智能路由+测试")],
+    defaultTarget: "daily",
+  });
+  const reply = await env.coordinator.coordinate({ routeId: "wx", messageId: "amb", text: "微信智能路由会话, 推送到 GitHub" });
+  assert.match(reply, /#492/);
+  assert.match(reply, /#485/);
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "missing", text: "不存在的名字会话, 推送到 GitHub" });
+  assert.equal(env.targetPrompts.length, 0);
+});
+
 test("R1 目标 404 且决策目标无效时按原文明确 # 只投递一次, 失败不回退澄清", async (t) => {
   const env = await createEnvironment(t, {
     failTarget: true,

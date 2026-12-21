@@ -3,8 +3,8 @@ import type { ConfigurationStore } from "../config/store.ts";
 import type { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { RegistrySnapshot, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
-import type { RouterEnvelopeContext } from "./intent-router.ts";
-import { parseModelSelectionReply } from "./model-intent.ts";
+import { classifyRouterIntent, type RouterEnvelopeContext } from "./intent-router.ts";
+import { classifyModelMessage, parseModelSelectionReply } from "./model-intent.ts";
 import {
   isClarificationExpired,
   RouterTurnStore,
@@ -135,6 +135,30 @@ export class RouterCoordinator {
     });
     if (!attempt.created) return this.replayReply(attempt.record);
 
+    // 仅处理明确称呼工作会话的业务指令, 模型管理和显式索引保留原路径.
+    const addressed = input.text.trim().match(/^(?:请交给|交给|让|请)?([^,，:：。！？!?\n]{2,48}?)会话\s*[,，:：]\s*(\S[\s\S]*)$/u);
+    if (addressed && !/#\d/.test(input.text) && classifyRouterIntent(input.text) === "business" &&
+        classifyModelMessage(input.text).kind === "none" && !/^(当前|默认|当前工作|默认工作|工作)$/u.test(addressed[1].trim())) {
+      const snapshot = await this.options.registry.readSnapshot();
+      const normalize = (value: string) => value.replace(/\s+/gu, "").toLowerCase();
+      const name = normalize(addressed[1]);
+      const active = new Set(Object.values(snapshot.instances)
+        .filter(owner => owner.state !== "stale" && owner.state !== "stopping").map(owner => owner.sessionId));
+      const candidates = Object.values(snapshot.sessions).filter(entry =>
+        entry.sessionId !== snapshot.router.routerSessionId && active.has(entry.sessionId) && entry.name);
+      const exact = candidates.filter(entry => normalize(entry.name!) === name);
+      const matches = exact.length ? exact : candidates.filter(entry => {
+        const title = normalize(entry.name!);
+        return title.startsWith(name) && /^[+＋/·、|:：_-]/u.test(title.slice(name.length));
+      });
+      if (matches.length !== 1 || /^(智能)?路由$/u.test(name)) {
+        const choices = (matches.length ? matches : candidates).slice(0, 8);
+        return this.saveClarification(key, input.text, "请确认要处理这条消息的工作会话:",
+          choices.map(formatSession), choices.map(entry => entry.sessionId));
+      }
+      return this.deliverExplicit(input, key, turnId, matches[0]);
+    }
+
     const context = await this.buildContext();
     let plan: RouterPlan;
     try {
@@ -147,6 +171,21 @@ export class RouterCoordinator {
 
     const result = await this.applyPlan(input, key, turnId, plan);
     return plan.notice ? plan.notice + "\n" + result : result;
+  }
+
+  /** 确定性目标和显式索引共用同一条投递路径. */
+  private async deliverExplicit(input: RouterCoordinateInput, key: string, turnId: string, target: SessionIndexRecord): Promise<string> {
+    const label = formatSession(target);
+    await this.setAttemptTarget(key, target.sessionId, label, turnId);
+    try {
+      const reply = await this.deliverOnce(target, input.text, label);
+      await this.finish(key, "delivered", label, undefined, input.text, "delivered");
+      return reply;
+    } catch (error) {
+      const reason = `${label} 投递失败: ${describeFailure(error)}`;
+      await this.finish(key, "failed", label, reason, input.text, "failed");
+      return reason;
+    }
   }
 
   /** 执行一份已锁定的路由决策, 结果与模型切换通知分开生成. */
@@ -162,17 +201,7 @@ export class RouterCoordinator {
     // 原文明确 # 目标优先于模型澄清, 直接投原文; 普通连续对话仍由默认目标兜底。
     const explicit = this.resolveExplicitTarget(input.text, snapshot, routerSessionId);
     if (explicit) {
-      const explicitLabel = formatSession(explicit);
-      await this.setAttemptTarget(key, explicit.sessionId, explicitLabel, turnId);
-      try {
-        const reply = await this.deliverOnce(explicit, input.text, explicitLabel);
-        await this.finish(key, "delivered", explicitLabel, undefined, input.text, "delivered");
-        return reply;
-      } catch (error) {
-        const reason = `${explicitLabel} 投递失败: ${describeFailure(error)}`;
-        await this.finish(key, "failed", explicitLabel, reason, input.text, "failed");
-        return reason;
-      }
+      return this.deliverExplicit(input, key, turnId, explicit);
     }
 
     if (plan.kind === "ask") {

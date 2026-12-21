@@ -482,6 +482,9 @@ export class SmartRouterService {
     if (isWrite && (text.match(/#\d+/g) ?? []).length > 1) {
       return { options: [], reason: "每次只能指定一个会话" };
     }
+    if (intent.kind === "status" && /^(?:请|帮我)?(?:当前|现在|目前)?(?:智能)?路由(?:会话)?(?:现在|当前|目前)?(?:使用|用|是|的)/u.test(text) && !/#\d/.test(text)) {
+      return routerExists ? { sessionId: routerSessionId, options: [] } : { options: [], reason: "路由会话不存在" };
+    }
     if (/(当前工作|当前会话|工作目标|默认工作)/.test(text)) {
       const id = snapshot.router.defaultTargetSessionId;
       return id && snapshot.sessions[id]

@@ -48,9 +48,24 @@ function createService(promptImpl: (message: string) => Promise<string>) {
 
 test("路由意图规则区分 Hub 元问题和业务问题", () => {
   assert.equal(classifyRouterIntent("当前有哪些活跃会话？"), "router_direct");
+  assert.equal(classifyRouterIntent("微信智能路由会话，推送到github吧。"), "business");
   assert.equal(classifyRouterIntent("查看当前路由状态"), "router_direct");
   assert.equal(classifyRouterIntent("帮我通过今天的日报"), "router_direct");
   assert.equal(classifyRouterIntent("短链那个会话任务，我觉得这样不够稳"), "business");
+});
+
+test("微信口语模型查询读取入口的实际状态, 不请求推理", async () => {
+  const service = new SmartRouterService({} as never, {} as never, createRegistry() as never, {} as never, {
+    status: async (origin: string, target: string) => {
+      assert.equal(origin, "router-1");
+      assert.equal(target, "router-1");
+      return "magpie/workbuddy-ai/hy4flash-free";
+    },
+    hasPending: async () => false,
+  } as never);
+  for (const text of ["当前路由会话使用的是那个模型？", "当前路由会话使用的是哪个模型？"]) {
+    assert.deepEqual(await service.planRouterTurn(text, "test", text), { kind: "meta", reply: "magpie/workbuddy-ai/hy4flash-free" });
+  }
 });
 
 test("路由轮次信封要求业务问题调用 router_dispatch 或 router_ask_user", () => {
