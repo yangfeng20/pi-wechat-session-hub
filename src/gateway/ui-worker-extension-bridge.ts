@@ -29,6 +29,7 @@ import {
 interface PendingUiPrompt {
   expectedText: string;
   remoteTurnStarted: boolean;
+  interrupted?: boolean;
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -224,6 +225,10 @@ export class UiWorkerExtensionBridge {
     ) {
       this.latestModelError = modelErrorFromText(event.message.errorMessage);
     }
+    if (this.pendingPrompt?.remoteTurnStarted && event.message.role === "assistant" && event.message.stopReason === "aborted") {
+      this.pendingPrompt.interrupted = true;
+      return;
+    }
     if (this.pendingPrompt?.remoteTurnStarted && isRouterReceipt(this.pendingPrompt.expectedText, event.message)) {
       this.latestAssistantText = "路由决策已记录";
       return;
@@ -244,7 +249,9 @@ export class UiWorkerExtensionBridge {
     const pending = this.pendingPrompt;
     if (pending?.remoteTurnStarted) {
       this.pendingPrompt = undefined;
-      if (this.latestModelError) {
+      if (pending.interrupted) {
+        pending.resolve({ interrupted: true });
+      } else if (this.latestModelError) {
         pending.reject(this.latestModelError);
       } else if (this.latestAssistantText) {
         pending.resolve({ reply: this.latestAssistantText });
@@ -424,7 +431,16 @@ export class UiWorkerExtensionBridge {
       return this.handleSetSessionModel(params);
     }
     if (method === "abort") {
-      this.context?.abort();
+      if (!this.context) {
+        throw new UiWorkerIpcError("worker_disconnected", "UI worker session context 不可用。 ");
+      }
+      const requestedTimeout = typeof params.timeoutMs === "number" &&
+        Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+        ? Math.min(params.timeoutMs, 60000)
+        : 10000;
+      this.context.abort();
+      await this.waitForIdle(requestedTimeout);
+      this.sendState("idle");
       return { accepted: true };
     }
     if (method === "shutdown") {

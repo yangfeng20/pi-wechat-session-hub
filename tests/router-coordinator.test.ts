@@ -9,6 +9,8 @@ import { readRecentTopics } from "../src/router/session-topics.ts";
 import { RouterCoordinator } from "../src/router/router-coordinator.ts";
 import { RouterPromptError, type RouterPlan, SmartRouterService } from "../src/router/smart-router-service.ts";
 import { RouterTurnStore } from "../src/router/router-turn-store.ts";
+import type { SessionLifecycleService } from "../src/gateway/session-lifecycle-service.ts";
+import { hasExplicitForceIntent } from "../src/gateway/session-lifecycle.ts";
 
 interface Session {
   sessionId: string;
@@ -43,6 +45,7 @@ interface EnvironmentOptions {
   sessions?: Session[];
   busyOnce?: boolean;
   modelPending?: boolean;
+  sessionLifecycle?: Partial<SessionLifecycleService>;
 }
 
 interface Environment {
@@ -146,6 +149,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     registry: registry as never,
     workerManager: workerManager as never,
     configStore: configStore as never,
+    ...(options.sessionLifecycle ? { sessionLifecycle: options.sessionLifecycle as SessionLifecycleService } : {}),
   };
   return {
     coordinator: new RouterCoordinator(deps),
@@ -600,4 +604,283 @@ test("B 真实 owner 忙时有界等待空闲后只投递一次并透传 owner �
   assert.equal(env.targetPrompts[0].sessionId, "shortlink");
   assert.equal(env.targetPrompts[0].instanceId, "i-shortlink");
   assert.match(reply, /#12 短链排查/u);
+});
+
+test("创建会话决策只把初始任务交给新会话, 重放与重启不重复创建", async t => {
+  const calls: Array<Record<string, unknown>> = [];
+  const lifecycle = {
+    createSession: async (options: Record<string, unknown>) => {
+      calls.push(options);
+      return {
+        session: session("new-session", 30, "探索会话"),
+        created: true,
+        resumed: false,
+        smartMode: true,
+        taskReply: "探索完成",
+      };
+    },
+  };
+  const plan: RouterPlan = {
+    kind: "create",
+    decision: {
+      kind: "create",
+      turnId: "turn",
+      projectAlias: "demo",
+      name: "探索会话",
+      mode: "ui",
+      task: "探索一下微信会话记录查询",
+      createdAt: 1,
+    },
+  };
+  const env = await createEnvironment(t, {
+    plan,
+    sessionLifecycle: lifecycle as never,
+  });
+  const input = {
+    routeId: "wx-create",
+    messageId: "create-1",
+    text: "创建一个前台会话, 探索一下微信会话记录查询",
+  };
+  const reply = await env.coordinator.coordinate(input);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].projectAlias, "demo");
+  assert.equal(calls[0].mode, "ui");
+  assert.equal(calls[0].initialTask, "探索一下微信会话记录查询");
+  assert.notEqual(calls[0].initialTask, input.text);
+  assert.match(reply, /已创建会话 #30 探索会话/);
+  assert.match(reply, /探索完成/);
+  assert.match(reply, /默认工作目标/);
+
+  const replay = await env.coordinator.coordinate(input);
+  assert.match(replay, /不重复投递/);
+  const afterRestart = await env.createCoordinator().coordinate(input);
+  assert.match(afterRestart, /不重复投递/);
+  assert.equal(calls.length, 1);
+});
+
+test("创建会话后初始任务失败不重建, 重放也不再次创建", async t => {
+  let calls = 0;
+  const lifecycle = {
+    createSession: async () => {
+      calls += 1;
+      return {
+        session: session("new-failed", 31, "新会话"),
+        created: true,
+        resumed: false,
+        smartMode: true,
+        taskError: "目标会话忙碌",
+      };
+    },
+  };
+  const env = await createEnvironment(t, {
+    sessionLifecycle: lifecycle as never,
+    plan: {
+      kind: "create",
+      decision: {
+        kind: "create",
+        turnId: "turn",
+        projectAlias: "demo",
+        task: "探索一下",
+        createdAt: 1,
+      },
+    },
+  });
+  const input = { routeId: "wx-create-fail", messageId: "create-fail", text: "创建会话并探索一下" };
+  const reply = await env.coordinator.coordinate(input);
+  assert.match(reply, /已创建会话 #31 新会话/);
+  assert.match(reply, /初始任务投递失败/);
+  assert.match(reply, /不会自动重建或重投/);
+  assert.equal(calls, 1);
+  const replay = await env.coordinator.coordinate(input);
+  assert.match(replay, /不会自动再投/);
+  const afterRestart = await env.createCoordinator().coordinate(input);
+  assert.match(afterRestart, /不会自动再投/);
+  assert.equal(calls, 1);
+  const record = await env.store.get(RouterTurnStore.keyFor("wx-create-fail", "create-fail"));
+  assert.equal(record?.status, "failed");
+});
+
+test("恢复会话决策校验显式索引冲突, 透传可选任务且不重复创建", async t => {
+  const calls: Array<Record<string, unknown>> = [];
+  const lifecycle = {
+    resumeSession: async (options: Record<string, unknown>) => {
+      calls.push(options);
+      return {
+        session: session("shortlink", 12, "短链排查"),
+        created: false,
+        resumed: true,
+        smartMode: true,
+        taskReply: "继续排查完成",
+      };
+    },
+  };
+  const env = await createEnvironment(t, { sessionLifecycle: lifecycle as never });
+  env.setPlan({
+    kind: "resume",
+    decision: { kind: "resume", turnId: "turn", sessionId: "shortlink", task: "继续排查", createdAt: 1 },
+  });
+  const conflict = await env.coordinator.coordinate({
+    routeId: "wx-resume",
+    messageId: "resume-conflict",
+    text: "恢复 #7 会话并继续排查",
+  });
+  assert.match(conflict, /显式索引与路由决策冲突/);
+  assert.equal(calls.length, 0);
+
+  const input = {
+    routeId: "wx-resume",
+    messageId: "resume-ok",
+    text: "恢复 #12 短链排查并继续排查",
+  };
+  const reply = await env.coordinator.coordinate(input);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, "shortlink");
+  assert.equal(calls[0].initialTask, "继续排查");
+  assert.match(reply, /已恢复会话 #12 短链排查/);
+  assert.match(reply, /继续排查完成/);
+  await env.createCoordinator().coordinate(input);
+  assert.equal(calls.length, 1);
+});
+
+test("关闭会话决策的强制中断只采信用户原文, 不盲信模型 force", async t => {
+  const calls: Array<Record<string, unknown>> = [];
+  const lifecycle = {
+    stopSession: async (options: Record<string, unknown>) => {
+      calls.push(options);
+      return {
+        session: session("shortlink", 12, "短链排查"),
+        reply: "会话 #12 短链排查 已停止并保存, 可恢复。",
+        stoppedInstances: 1,
+        forced: options.force === true,
+      };
+    },
+  };
+  const env = await createEnvironment(t, {
+    sessionLifecycle: lifecycle as never,
+    plan: {
+      kind: "stop",
+      decision: { kind: "stop", turnId: "turn", sessionId: "shortlink", force: true, createdAt: 1 },
+    },
+  });
+  await env.coordinator.coordinate({
+    routeId: "wx-stop",
+    messageId: "stop-ordinary",
+    text: "关闭 #12 短链排查",
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].force, false);
+  assert.equal(calls[0].userMessage, "关闭 #12 短链排查");
+
+  await env.coordinator.coordinate({
+    routeId: "wx-stop",
+    messageId: "stop-force",
+    text: "强制关闭 #12 短链排查",
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].force, true);
+
+  for (const [index, text] of [
+    "不要强制关闭 #12 短链排查",
+    "关闭 #12 短链排查, 不是强制关闭",
+    "关闭 #12 短链排查, 不需要强制关闭",
+    "我不希望强制关闭 #12 短链排查",
+    "不建议强制关闭 #12 短链排查",
+  ].entries()) {
+    await env.coordinator.coordinate({
+      routeId: "wx-stop",
+      messageId: `stop-no-force-${index}`,
+      text,
+    });
+    assert.equal(calls.at(-1)?.force, false, text);
+  }
+
+  env.setPlan({
+    kind: "stop",
+    decision: { kind: "stop", turnId: "turn", sessionId: "shortlink", force: false, createdAt: 1 },
+  });
+  await env.coordinator.coordinate({
+    routeId: "wx-stop",
+    messageId: "stop-ai-no-force",
+    text: "强制关闭 #12 短链排查",
+  });
+  assert.equal(calls.at(-1)?.force, false);
+});
+
+test("强制关闭意图只识别明确正向表达, 否定、疑问与条件表达一律拒绝", () => {
+  for (const text of [
+    "强制关闭 #12",
+    "帮我强制停止任务",
+    "强停",
+    "立即强制关闭",
+    "强制把会话关掉",
+    "强制把这个会话关闭",
+    "强行将任务中断",
+    "请强制关闭会话",
+  ]) {
+    assert.equal(hasExplicitForceIntent(text), true, text);
+  }
+  for (const text of [
+    "关闭 #12, 不是强制关闭",
+    "我不希望强制关闭",
+    "不建议强制关闭",
+    "关闭 #12, 不需要强制关闭",
+    "不要求强制关闭",
+    "没必要强制关闭",
+    "无须强制关闭",
+    "没有强制关闭",
+    "强制关闭不是必须的",
+    "能不能强制关闭 #12",
+    "强制关闭？",
+    "如果强制关闭会怎样",
+    "强制关闭 #12 的后果是什么",
+    "请解释强制关闭 #12",
+    "强制关闭 #12 的话就会丢记录",
+    "强制关闭 #12, 先别执行",
+    "立即强制",
+    "只强制中断任务, 保留会话",
+    "关闭 #12",
+  ]) {
+    assert.equal(hasExplicitForceIntent(text), false, text);
+  }
+});
+
+test("中断任务决策省略目标时使用默认目标, 显式索引冲突拒绝", async t => {
+  const calls: Array<Record<string, unknown>> = [];
+  const lifecycle = {
+    abortSession: async (options: Record<string, unknown>) => {
+      calls.push(options);
+      return {
+        session: session("shortlink", 12, "短链排查"),
+        aborted: true,
+        reply: "已中断会话 #12 短链排查 正在执行的任务, 会话保持活跃。",
+      };
+    },
+  };
+  const env = await createEnvironment(t, {
+    sessionLifecycle: lifecycle as never,
+    plan: {
+      kind: "abort",
+      decision: { kind: "abort", turnId: "turn", createdAt: 1 },
+    },
+  });
+  const reply = await env.coordinator.coordinate({
+    routeId: "wx-abort",
+    messageId: "abort-default",
+    text: "中断当前任务",
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, undefined);
+  assert.match(reply, /已中断会话/);
+
+  env.setPlan({
+    kind: "abort",
+    decision: { kind: "abort", turnId: "turn", sessionId: "shortlink", createdAt: 1 },
+  });
+  const conflict = await env.coordinator.coordinate({
+    routeId: "wx-abort",
+    messageId: "abort-conflict",
+    text: "中断 #7 的任务",
+  });
+  assert.match(conflict, /显式索引与路由决策冲突/);
+  assert.equal(calls.length, 1);
 });

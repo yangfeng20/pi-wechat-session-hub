@@ -246,6 +246,47 @@ export class DurableMessageQueue {
   }
 
   /**
+   * 原子登记一条不入队的优先控制消息, 复用持久去重索引防止重启重放。
+   *
+   * 仅用于 /abort、/stop 等必须在当前长任务执行期间立即生效的控制命令;
+   * 普通队列消息仍保持原有 FIFO 顺序。
+   *
+   * @param routeId route 稳定 ID。
+   * @param messageId channel 提供的幂等消息 ID。
+   * @returns 是否已处理过同一 messageId。
+   */
+  async recordControlMessage(
+    routeId: string,
+    messageId: string,
+  ): Promise<{ duplicate: boolean }> {
+    if (!routeId.trim() || !messageId.trim()) {
+      throw new DurableQueueError(
+        "invalid_queue_transition",
+        "routeId 与 messageId 不能为空。",
+      );
+    }
+    return this.withWriteQueue(async () => {
+      await this.lease.assertOwned();
+      const items = await this.loadRoute(routeId);
+      if ([...items.values()].some((item) => item.messageId === messageId)) {
+        return { duplicate: true };
+      }
+      const index = await this.readDedupeIndex(routeId);
+      const hash = hashMessageId(messageId);
+      if (index.entries.some((entry) => entry.messageHash === hash)) {
+        return { duplicate: true };
+      }
+      const completedAt = new Date().toISOString();
+      const entries = [
+        ...index.entries.filter((entry) => entry.messageHash !== hash),
+        { messageHash: hash, completedAt },
+      ].slice(-MAX_RECENT_DEDUPE_IDS);
+      await this.writeDedupeIndexUnlocked(routeId, { schemaVersion: 1, entries });
+      return { duplicate: false };
+    });
+  }
+
+  /**
    * 入队并按 route FIFO 处理消息; handler 应先完成实际回复投递再返回。
    *
    * @param routeId route 稳定 ID。

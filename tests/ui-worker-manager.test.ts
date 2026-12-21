@@ -138,6 +138,7 @@ function createFakeUiWorker(
     },
     isIdle: () => state.idle,
     abort: () => {
+      bridge.onMessageEnd({ message: { role: "assistant", stopReason: "aborted", content: [] } });
       state.idle = true;
       bridge.onAgentSettled();
     },
@@ -480,7 +481,10 @@ test("UI worker 握手、Pi 原生会话切换和微信 route 目标选择", { t
     assert.equal(resumeResult.state, "completed");
     const resumed = (await registry.readSnapshot()).sessions[switchedSessionId];
     assert.equal(resumed.sessionId, switchedSessionId);
-    assert.equal(resumed.mode, "background");
+    assert.equal(resumed.mode, "ui");
+    await assert.rejects(gatewayWorkerManager.stop(switchedSessionId, true, "stale-instance"), /没有可停止/);
+    await assert.rejects(gatewayWorkerManager.abort(switchedSessionId, "stale-instance"), /没有可中断/);
+    assert.equal((await gatewayWorkerManager.getAvailableOwner(switchedSessionId))?.mode, "ui");
     assert.equal(resumed.state, "active");
     const stopResumedResult = await router.receive({
       messageId: "ui-stop-resumed-message",
@@ -783,6 +787,97 @@ test("UI 路由检查模型、切换回读, 忙碌拒绝且 assistant 错误脱�
     );
     workers[0].modelState.settle?.();
     await runningPrompt;
+  } finally {
+    for (const worker of workers) {
+      await worker.bridge.onSessionShutdown({ reason: "quit" }).catch(() => undefined);
+    }
+    await uiManager.detachGateway().catch(() => undefined);
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("UI worker 中断只结束当前任务并保留 tab 连接活跃", { timeout: 20000 }, async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-ui-abort-"));
+  const agentDirectory = join(temporaryDirectory, "pi-agent");
+  const managerDirectory = join(agentDirectory, "wechat-session-manager");
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "ui-abort");
+  const sessionsDirectory = join(temporaryDirectory, "pi-sessions");
+  await mkdir(projectPath, { recursive: true });
+  await mkdir(sessionsDirectory, { recursive: true });
+  const configStore = new ConfigurationStore(join(agentDirectory, "wechat-session-manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    projects: {
+      ...config.projects,
+      demo: { displayName: "UI 中断测试", path: projectPath },
+    },
+  }));
+  const projectService = new ProjectService(configStore);
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const endpoint = createStableNamedPipe(managerDirectory);
+  const server = new UiWorkerIpcServer(managerDirectory, registry, lease, { endpoint });
+  const workers: FakeUiWorker[] = [];
+  const launcher = {
+    launch: async (directory: string, cwd: string, launchId: string): Promise<void> => {
+      const launch = await readUiWorkerLaunchRecord(directory, launchId);
+      const sessionId = launch.mode === "resume" ? launch.sessionId! : "fake-ui-abort-session";
+      const sessionFile = launch.mode === "resume"
+        ? launch.sessionFile!
+        : join(sessionsDirectory, `${sessionId}.jsonl`);
+      if (launch.mode === "new") {
+        await writeFile(sessionFile, `${JSON.stringify({ id: sessionId })}\n`, "utf8");
+      }
+      const worker = createFakeUiWorker(launch, cwd, sessionId, sessionFile, projectService);
+      workers.push(worker);
+      await worker.bridge.attach(worker.pi, worker.context);
+    },
+  };
+  const uiManager = new UiWorkerManager({
+    managerDirectory,
+    projectService,
+    registry,
+    ipcServer: server,
+    launcher,
+    invocation: { command: process.execPath, args: [process.execPath] },
+    extensionPath: join(process.cwd(), "extensions", "wechat-session-hub.ts"),
+    registrationTimeoutMs: 5000,
+    shutdownTimeoutMs: 5000,
+    platform: "win32",
+    probeCapability: async () => ({ supported: true, executable: "C:/WindowsApps/wt.exe" }),
+  });
+  try {
+    await server.listen();
+    const created = await uiManager.startNew("demo", "UI 中断");
+    const worker = workers[0];
+    assert.ok(worker);
+    worker.modelState.deferSettle = true;
+    const pending = uiManager.prompt(created.sessionId, "长任务");
+    const pendingRejected = assert.rejects(pending, /本轮任务已中断/);
+    const deadline = Date.now() + 3000;
+    let running = false;
+    while (Date.now() < deadline) {
+      const snapshot = await registry.readSnapshot();
+      if (snapshot.instances[worker.instanceId]?.state === "running") {
+        running = true;
+        break;
+      }
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10));
+    }
+    assert.equal(running, true);
+    assert.equal(await uiManager.abort(created.sessionId), true);
+    await pendingRejected;
+    assert.equal(worker.state.idle, true);
+    assert.equal(uiManager.hasConnection(worker.instanceId), true);
+    const afterAbort = await registry.readSnapshot();
+    assert.ok(afterAbort.instances[worker.instanceId]);
+    assert.equal(afterAbort.instances[worker.instanceId].state, "idle");
+    assert.equal(afterAbort.sessions[created.sessionId].state, "active");
+    worker.modelState.deferSettle = false;
+    assert.equal(await uiManager.prompt(created.sessionId, "继续"), "UI fake reply: 继续");
   } finally {
     for (const worker of workers) {
       await worker.bridge.onSessionShutdown({ reason: "quit" }).catch(() => undefined);

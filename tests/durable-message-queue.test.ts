@@ -269,3 +269,37 @@ test("被跳过的消息仍可通过 retry 重新执行", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("优先控制消息复用持久去重索引, 重启后不重复执行且不影响普通队列顺序", async () => {
+  const { directory, lease, queue } = await createQueueFixture();
+  try {
+    const first = await queue.recordControlMessage("route-1", "control-1");
+    assert.equal(first.duplicate, false);
+    const duplicate = await queue.recordControlMessage("route-1", "control-1");
+    assert.equal(duplicate.duplicate, true);
+
+    const restarted = new DurableMessageQueue(directory, lease);
+    const afterRestart = await restarted.recordControlMessage("route-1", "control-1");
+    assert.equal(afterRestart.duplicate, true);
+
+    await restarted.enqueue("route-1", "message-1", "第一条", 5);
+    await restarted.enqueue("route-1", "message-2", "第二条", 5);
+    const processed: string[] = [];
+    const processor = async (item: { messageId: string }): Promise<string> => {
+      processed.push(item.messageId);
+      return `reply-${item.messageId}`;
+    };
+    const firstResult = await restarted.dispatch("route-1", "message-1", "第一条", 5, processor);
+    const secondResult = await restarted.dispatch("route-1", "message-2", "第二条", 5, processor);
+    assert.equal(firstResult.reply, "reply-message-1");
+    assert.equal(secondResult.reply, "reply-message-2");
+    assert.deepEqual(processed, ["message-1", "message-2"]);
+
+    const reused = await restarted.dispatch("route-1", "control-1", "同一 ID 普通消息", 5, processor);
+    assert.equal(reused.duplicate, true);
+    assert.deepEqual(processed, ["message-1", "message-2"]);
+  } finally {
+    await lease.release();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

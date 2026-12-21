@@ -29,6 +29,7 @@ import { readRecentTopics } from "../router/session-topics.ts";
 import { SmartRouterService } from "../router/smart-router-service.ts";
 import { RouterTurnStore } from "../router/router-turn-store.ts";
 import { RouterCoordinator } from "../router/router-coordinator.ts";
+import { SessionLifecycleService } from "./session-lifecycle-service.ts";
 import { SessionModelStore } from "../router/model-store.ts";
 import { SessionModelService } from "../router/session-model-service.ts";
 import { ReviewStore } from "../review/store.ts";
@@ -88,6 +89,7 @@ export class GatewayRuntime extends EventEmitter {
     private readonly uiIpcServer: UiWorkerIpcServer,
     private readonly router: GatewayCommandRouter,
     private readonly smartRouter: SmartRouterService,
+    private readonly sessionLifecycle: SessionLifecycleService,
     private readonly reviewService: ReviewService,
     private readonly channel: IlinkChannelAdapter,
     private readonly notificationService?: NotificationService,
@@ -207,6 +209,12 @@ export class GatewayRuntime extends EventEmitter {
         gatewayWorkerManager,
         sessionModels,
       );
+      const sessionLifecycle = new SessionLifecycleService({
+        configStore: options.configStore,
+        projectService: options.projectService,
+        registry,
+        workerManager: gatewayWorkerManager,
+      });
       const routerStore = new RouterTurnStore(dataDirectory, lease);
       const routerCoordinator = new RouterCoordinator({
         smartRouter,
@@ -214,6 +222,7 @@ export class GatewayRuntime extends EventEmitter {
         registry,
         workerManager: gatewayWorkerManager,
         configStore: options.configStore,
+        sessionLifecycle,
       });
       const api = new IlinkApiClient({
         credentials,
@@ -251,6 +260,7 @@ export class GatewayRuntime extends EventEmitter {
         notificationService,
         smartRouter,
         routerCoordinator,
+        sessionLifecycle,
         reviewService,
         uiModeCapability: () => uiWorkerManager!.describeUiModeCapability(),
         replySink: (routeId, messageId, reply, replyContext) =>
@@ -266,6 +276,7 @@ export class GatewayRuntime extends EventEmitter {
         uiIpcServer,
         router,
         smartRouter,
+        sessionLifecycle,
         reviewService,
         channel,
         notificationService,
@@ -416,6 +427,95 @@ export class GatewayRuntime extends EventEmitter {
         truncated: filtered.length > visible.length,
         sessions: visible,
       };
+    }
+    if (operation === "router_list_projects") {
+      this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
+      if (!this.sessionLifecycle) {
+        throw new Error("当前 Hub 未接入会话生命周期服务。");
+      }
+      return this.sessionLifecycle.listProjects();
+    }
+    if (operation === "router_create_session") {
+      const turnId = readOptionalString(payload, "turnId");
+      const projectAlias = readOptionalString(payload, "project") ??
+        readOptionalString(payload, "projectAlias") ?? "";
+      const mode = payload.mode === undefined ? undefined : payload.mode;
+      if (mode !== undefined && mode !== "background" && mode !== "ui") {
+        throw new Error("会话模式只能是 background 或 ui。");
+      }
+      const name = payload.name === undefined
+        ? undefined
+        : readNonEmptyString(payload, "name");
+      const task = payload.task !== undefined
+        ? readNonEmptyString(payload, "task")
+        : payload.initialTask !== undefined
+          ? readNonEmptyString(payload, "initialTask")
+          : undefined;
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "create",
+        turnId: turnId ?? "",
+        projectAlias,
+        ...(name ? { name } : {}),
+        ...(mode ? { mode } : {}),
+        ...(task ? { task } : {}),
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("创建会话决策未被接受: 缺少项目、轮次缺失或过期、重复决策, 或项目不是合法 alias。");
+      }
+      return { accepted: true, message: "创建会话决策已记录, Hub 将在路由结束后校验项目并执行一次。" };
+    }
+    if (operation === "router_resume_session") {
+      const turnId = readOptionalString(payload, "turnId");
+      const sessionId = readRequiredString(payload, "sessionId");
+      const task = payload.task !== undefined
+        ? readNonEmptyString(payload, "task")
+        : payload.initialTask !== undefined
+          ? readNonEmptyString(payload, "initialTask")
+          : undefined;
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "resume",
+        turnId: turnId ?? "",
+        sessionId,
+        ...(task ? { task } : {}),
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("恢复会话决策未被接受: 轮次缺失或过期、重复决策, 或目标为路由会话自身。");
+      }
+      return { accepted: true, message: "恢复会话决策已记录, Hub 将在路由结束后恢复并切换默认目标。" };
+    }
+    if (operation === "router_stop_session") {
+      const turnId = readOptionalString(payload, "turnId");
+      const sessionId = readRequiredString(payload, "sessionId");
+      if (payload.force !== undefined && typeof payload.force !== "boolean") {
+        throw new Error("force 必须是布尔值。");
+      }
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "stop",
+        turnId: turnId ?? "",
+        sessionId,
+        force: payload.force === true,
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("关闭会话决策未被接受: 轮次缺失或过期、重复决策, 或目标为路由会话自身。");
+      }
+      return { accepted: true, message: "关闭会话决策已记录, Hub 将在路由结束后校验忙碌状态并执行一次。" };
+    }
+    if (operation === "router_abort_session") {
+      const turnId = readOptionalString(payload, "turnId");
+      const sessionId = readOptionalString(payload, "sessionId");
+      const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "abort",
+        turnId: turnId ?? "",
+        ...(sessionId ? { sessionId } : {}),
+        createdAt: Date.now(),
+      });
+      if (!accepted) {
+        throw new Error("中断任务决策未被接受: 轮次缺失或过期、重复决策, 或目标为路由会话自身。");
+      }
+      return { accepted: true, message: "中断任务决策已记录, Hub 将在路由结束后中断正在执行的任务。" };
     }
     if (operation === "router_set_default") {
       this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
@@ -987,6 +1087,14 @@ function readRequiredString(payload: Record<string, unknown>, key: string): stri
 function readOptionalString(payload: Record<string, unknown>, key: string): string | undefined {
   const value = payload[key];
   return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function readNonEmptyString(payload: Record<string, unknown>, key: string): string {
+  const value = payload[key];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Hub extension 参数 ${key} 必须是非空字符串。`);
+  }
+  return value;
 }
 
 function clampInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {

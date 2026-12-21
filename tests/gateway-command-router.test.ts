@@ -16,6 +16,8 @@ import { DurableMessageQueue } from "../src/gateway/durable-message-queue.ts";
 import type { IlinkReplyContext } from "../src/gateway/channel-types.ts";
 import { ReviewService } from "../src/review/service.ts";
 import { ReviewStore } from "../src/review/store.ts";
+import { SessionLifecycleError } from "../src/gateway/session-lifecycle.ts";
+import { SessionLifecycleService } from "../src/gateway/session-lifecycle-service.ts";
 import {
   GatewayAuthorizationError,
   GatewayCommandRouter,
@@ -1677,6 +1679,725 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
     const business = "请帮我检查一下短链服务的状态, 谢谢";
     await router.receive({ messageId: "rv-business", senderId: "wx-reviewer", text: business });
     assert.equal(prompts.at(-1), business);
+  } finally {
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("会话生命周期服务统一支持项目查询、创建、恢复、关闭、中断与路由入口保护", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-lifecycle-service-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  const outsidePath = join(temporaryDirectory, "outside");
+  const configPath = join(temporaryDirectory, "manager.json");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  await mkdir(projectPath, { recursive: true });
+  await mkdir(outsidePath, { recursive: true });
+  const configStore = new ConfigurationStore(configPath);
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    wechat: { ...config.wechat, authorizedUserId: "wx-lifecycle" },
+  }));
+  const projectService = new ProjectService(configStore);
+  await projectService.add("demo", "演示项目", projectPath);
+  await projectService.setDefault("demo");
+  await configStore.update((config) => ({
+    ...config,
+    projects: {
+      ...config.projects,
+      evil: { displayName: "外部项目", path: outsidePath },
+    },
+  }));
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const routerSessionFile = join(projectPath, "router.jsonl");
+  await writeFile(routerSessionFile, `${JSON.stringify({ id: "router" })}\n`, "utf8");
+  const routerSession = await registry.upsertSession({
+    sessionId: "router",
+    sessionFile: routerSessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    name: "智能路由",
+    mode: "background",
+    state: "saved",
+    lastActivityAt: new Date().toISOString(),
+  });
+  await registry.upsertInstance({
+    instanceId: "i-router",
+    pid: process.pid,
+    processBirthId: `${process.pid}:lifecycle-router`,
+    sessionId: routerSession.sessionId,
+    sessionFile: routerSessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    mode: "background",
+    state: "idle",
+    heartbeatAt: new Date().toISOString(),
+  });
+  await registry.setRoute("wx-smart", {
+    sessionId: routerSession.sessionId,
+    workerInstanceId: "i-router",
+    generation: 1,
+    updatedAt: new Date().toISOString(),
+  });
+  await registry.setRouterState({
+    mode: "smart",
+    routerSessionId: routerSession.sessionId,
+    updatedAt: new Date().toISOString(),
+  });
+
+  const calls = {
+    startNew: [] as Array<{ projectAlias: string; name?: string; mode?: string }>,
+    resume: [] as string[],
+    prompts: [] as Array<{ sessionId: string; message: string; instanceId?: string }>,
+    stops: [] as Array<{ sessionId: string; abortRunning: boolean; instanceId?: string }>,
+    aborts: [] as Array<{ sessionId: string; instanceId?: string }>,
+  };
+  let createdSequence = 0;
+  const workerManager: GatewayWorkerService = {
+    startNew: async (projectAlias, name, mode = "background") => {
+      calls.startNew.push({ projectAlias, ...(name ? { name } : {}), mode });
+      createdSequence += 1;
+      const sessionId = `created-${createdSequence}`;
+      const sessionFile = join(projectPath, `${sessionId}.jsonl`);
+      const session = await registry.upsertSession({
+        sessionId,
+        sessionFile,
+        cwd: projectPath,
+        projectAlias,
+        ...(name ? { name } : {}),
+        mode,
+        state: "pending",
+        lastActivityAt: new Date().toISOString(),
+      });
+      await registry.upsertInstance({
+        instanceId: `i-${sessionId}`,
+        pid: process.pid,
+        processBirthId: `${process.pid}:${sessionId}`,
+        sessionId,
+        sessionFile,
+        cwd: projectPath,
+        projectAlias,
+        mode,
+        state: "idle",
+        heartbeatAt: new Date().toISOString(),
+      });
+      return session;
+    },
+    resume: async (sessionId, mode = "background") => {
+      calls.resume.push(sessionId);
+      const snapshot = await registry.readSnapshot();
+      const session = snapshot.sessions[sessionId];
+      if (!session) {
+        throw new Error(`未找到会话: ${sessionId}`);
+      }
+      await registry.upsertInstance({
+        instanceId: `i-resumed-${sessionId}`,
+        pid: process.pid,
+        processBirthId: `${process.pid}:resumed-${sessionId}`,
+        sessionId,
+        sessionFile: session.sessionFile,
+        cwd: session.cwd,
+        projectAlias: session.projectAlias,
+        mode,
+        state: "idle",
+        heartbeatAt: new Date().toISOString(),
+      });
+      return registry.upsertSession({
+        ...session,
+        mode,
+        state: "active",
+        lastActivityAt: new Date().toISOString(),
+      });
+    },
+    prompt: async (sessionId, message, instanceId) => {
+      calls.prompts.push({ sessionId, message, ...(instanceId ? { instanceId } : {}) });
+      return `任务完成: ${message}`;
+    },
+    stop: async (sessionId, abortRunning = false, instanceId) => {
+      calls.stops.push({ sessionId, abortRunning, ...(instanceId ? { instanceId } : {}) });
+      const snapshot = await registry.readSnapshot();
+      const targets = Object.values(snapshot.instances).filter((instance) =>
+        instance.sessionId === sessionId && (!instanceId || instance.instanceId === instanceId),
+      );
+      for (const instance of targets) {
+        await registry.removeInstance(instance.instanceId);
+      }
+    },
+    abort: async (sessionId, instanceId) => {
+      calls.aborts.push({ sessionId, ...(instanceId ? { instanceId } : {}) });
+      const snapshot = await registry.readSnapshot();
+      const running = Object.values(snapshot.instances).find((instance) =>
+        instance.sessionId === sessionId &&
+        instance.state === "running" &&
+        (!instanceId || instance.instanceId === instanceId),
+      );
+      return Boolean(running);
+    },
+    getAvailableOwner: async (sessionId) => {
+      const snapshot = await registry.readSnapshot();
+      return Object.values(snapshot.instances).find((instance) =>
+        instance.sessionId === sessionId &&
+        instance.state !== "stale" &&
+        instance.state !== "stopping",
+      );
+    },
+    stopAll: async () => undefined,
+    listSessions: async () => Object.values((await registry.readSnapshot()).sessions),
+  };
+  const service = new SessionLifecycleService({
+    configStore,
+    projectService,
+    registry,
+    workerManager,
+  });
+
+  try {
+    const projects = await service.listProjects();
+    assert.deepEqual(projects, {
+      defaultProject: "demo",
+      projects: [{ alias: "demo", displayName: "演示项目", isDefault: true }],
+    });
+    assert.equal(JSON.stringify(projects).includes(projectPath), false);
+    assert.equal(JSON.stringify(projects).includes(outsidePath), false);
+
+    await assert.rejects(
+      service.createSession({}),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "project_required",
+    );
+    await assert.rejects(service.createSession({ projectAlias: "D:/arbitrary/path" }));
+    await assert.rejects(service.createSession({ projectAlias: "evil" }));
+    assert.equal(calls.startNew.length, 0);
+
+    const created = await service.createSession({
+      projectAlias: "demo",
+      name: "探索会话",
+      initialTask: "探索一下微信会话记录查询",
+    });
+    assert.equal(calls.startNew[0].mode, "background");
+    assert.equal(calls.prompts[0].message, "探索一下微信会话记录查询");
+    assert.equal(calls.prompts[0].sessionId, created.session.sessionId);
+    assert.equal((await registry.readSnapshot()).router.defaultTargetSessionId, created.session.sessionId);
+    assert.equal((await registry.readSnapshot()).routes["wx-smart"].sessionId, routerSession.sessionId);
+
+    const createdUi = await service.createSession({
+      projectAlias: "demo",
+      name: "前台探索",
+      mode: "ui",
+    });
+    assert.equal(calls.startNew[1].mode, "ui");
+    assert.equal((await registry.readSnapshot()).router.defaultTargetSessionId, createdUi.session.sessionId);
+    assert.equal(calls.prompts.length, 1);
+
+    const savedFile = join(projectPath, "saved-session.jsonl");
+    await writeFile(savedFile, `${JSON.stringify({ id: "saved-session" })}\n`, "utf8");
+    await registry.upsertSession({
+      sessionId: "saved-session",
+      sessionFile: savedFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      name: "历史会话",
+      mode: "background",
+      state: "saved",
+      lastActivityAt: new Date().toISOString(),
+    });
+    const resumed = await service.resumeSession({
+      sessionId: "saved-session",
+      initialTask: "继续排查",
+    });
+    assert.equal(resumed.created, false);
+    assert.equal(calls.resume.length, 1);
+    assert.equal(calls.startNew.length, 2);
+    assert.equal(calls.prompts.at(-1)?.message, "继续排查");
+    assert.equal((await registry.readSnapshot()).router.defaultTargetSessionId, "saved-session");
+    assert.equal((await registry.readSnapshot()).routes["wx-smart"].sessionId, routerSession.sessionId);
+    await service.resumeSession({ sessionId: "saved-session" });
+    assert.equal(calls.resume.length, 1);
+    await assert.rejects(
+      service.resumeSession({ sessionId: routerSession.sessionId }),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "session_forbidden",
+    );
+
+    await writeFile(createdUi.session.sessionFile, "{}\n", "utf8");
+    await service.stopSession({ sessionId: createdUi.session.sessionId });
+    const restoredUi = await service.resumeSession({ sessionId: createdUi.session.sessionId });
+    assert.equal(restoredUi.owner?.mode, "ui");
+    assert.equal(restoredUi.session.mode, "ui");
+    assert.equal((await registry.readSnapshot()).routes["wx-smart"].sessionId, routerSession.sessionId);
+    assert.equal(calls.stops[0].sessionId, createdUi.session.sessionId);
+    const createdFile = created.session.sessionFile;
+    await writeFile(createdFile, `${JSON.stringify({ id: created.session.sessionId })}\n`, "utf8");
+    await registry.upsertInstance({
+      instanceId: "i-created-ui",
+      pid: process.pid,
+      processBirthId: `${process.pid}:created-ui`,
+      sessionId: created.session.sessionId,
+      sessionFile: createdFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      mode: "ui",
+      state: "idle",
+      heartbeatAt: new Date().toISOString(),
+    });
+    await registry.setRouterState({
+      ...(await registry.readSnapshot()).router,
+      defaultTargetSessionId: created.session.sessionId,
+      directSessionId: created.session.sessionId,
+      updatedAt: new Date().toISOString(),
+    });
+    await registry.setRoute("wx-bound", {
+      sessionId: created.session.sessionId,
+      workerInstanceId: "i-created-1",
+      generation: 1,
+      updatedAt: new Date().toISOString(),
+    });
+    const stopped = await service.stopSession({ sessionId: created.session.sessionId });
+    assert.equal(stopped.stoppedInstances, 2);
+    assert.deepEqual(
+      new Set(calls.stops.filter(entry => entry.sessionId === created.session.sessionId).map(entry => entry.instanceId)),
+      new Set(["i-created-1", "i-created-ui"]),
+    );
+    const afterStop = await registry.readSnapshot();
+    assert.equal(afterStop.router.defaultTargetSessionId, undefined);
+    assert.equal(afterStop.router.directSessionId, undefined);
+    assert.equal(afterStop.routes["wx-bound"], undefined);
+    assert.equal(afterStop.sessions[created.session.sessionId].state, "saved");
+    assert.equal(
+      Object.values(afterStop.instances).some((instance) => instance.sessionId === created.session.sessionId),
+      false,
+    );
+    assert.match(stopped.reply, /已停止并保存, 可恢复/);
+
+    const busyFile = join(projectPath, "busy-session.jsonl");
+    await writeFile(busyFile, `${JSON.stringify({ id: "busy-session" })}\n`, "utf8");
+    await registry.upsertSession({
+      sessionId: "busy-session",
+      sessionFile: busyFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      mode: "background",
+      state: "active",
+      lastActivityAt: new Date().toISOString(),
+    });
+    await registry.upsertInstance({
+      instanceId: "i-busy",
+      pid: process.pid,
+      processBirthId: `${process.pid}:busy`,
+      sessionId: "busy-session",
+      sessionFile: busyFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      mode: "background",
+      state: "running",
+      heartbeatAt: new Date().toISOString(),
+    });
+    await registry.setRouterState({
+      ...(await registry.readSnapshot()).router,
+      defaultTargetSessionId: "busy-session",
+      directSessionId: "saved-session",
+      updatedAt: new Date().toISOString(),
+    });
+    const stopsBeforeBusy = calls.stops.length;
+    await assert.rejects(
+      service.stopSession({ sessionId: "busy-session" }),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "session_busy",
+    );
+    for (const userMessage of [
+      "关闭会话",
+      "关闭 #12, 不是强制关闭",
+      "关闭 #12, 不需要强制关闭",
+      "我不希望强制关闭",
+      "不建议强制关闭",
+    ]) {
+      await assert.rejects(
+        service.stopSession({ sessionId: "busy-session", force: true, userMessage }),
+        (error: unknown) => error instanceof SessionLifecycleError && error.code === "session_busy",
+      );
+    }
+    assert.equal(calls.stops.length, stopsBeforeBusy);
+    assert.equal((await registry.readSnapshot()).router.defaultTargetSessionId, "busy-session");
+    const forced = await service.stopSession({
+      sessionId: "busy-session",
+      force: true,
+      userMessage: "强制关闭会话",
+    });
+    assert.equal(forced.forced, true);
+    assert.equal((await registry.readSnapshot()).router.directSessionId, "saved-session");
+    assert.equal(calls.stops.at(-1)?.abortRunning, true);
+    assert.equal((await registry.readSnapshot()).router.defaultTargetSessionId, undefined);
+
+    await registry.upsertSession({
+      sessionId: "running-session",
+      sessionFile: busyFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      mode: "background",
+      state: "active",
+      lastActivityAt: new Date().toISOString(),
+    });
+    await registry.upsertInstance({
+      instanceId: "i-running",
+      pid: process.pid,
+      processBirthId: `${process.pid}:running`,
+      sessionId: "running-session",
+      sessionFile: busyFile,
+      cwd: projectPath,
+      projectAlias: "demo",
+      mode: "background",
+      state: "running",
+      heartbeatAt: new Date().toISOString(),
+    });
+    await registry.setRouterState({
+      ...(await registry.readSnapshot()).router,
+      defaultTargetSessionId: "running-session",
+      updatedAt: new Date().toISOString(),
+    });
+    const aborted = await service.abortSession({});
+    assert.equal(aborted.aborted, true);
+    assert.equal(calls.aborts.at(-1)?.sessionId, "running-session");
+    const afterAbort = await registry.readSnapshot();
+    assert.equal(afterAbort.sessions["running-session"].state, "active");
+    assert.equal(afterAbort.instances["i-running"].state, "running");
+    assert.match(aborted.reply, /已中断会话/);
+
+    await registry.upsertInstance({
+      ...afterAbort.instances["i-running"],
+      state: "idle",
+    });
+    const abortsBeforeIdle = calls.aborts.length;
+    const idleAbort = await service.abortSession({});
+    assert.equal(idleAbort.aborted, false);
+    assert.match(idleAbort.reply, /没有正在执行的任务/);
+    assert.equal(calls.aborts.length, abortsBeforeIdle);
+
+    await assert.rejects(
+      service.abortSession({ sessionId: routerSession.sessionId }),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "session_forbidden",
+    );
+    await assert.rejects(
+      service.stopSession({ sessionId: routerSession.sessionId }),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "session_forbidden",
+    );
+
+    await registry.setRouterState({
+      ...(await registry.readSnapshot()).router,
+      mode: "direct",
+      updatedAt: new Date().toISOString(),
+    });
+    await registry.setRoute("wx-direct", {
+      sessionId: "running-session",
+      workerInstanceId: "i-running",
+      generation: 1,
+      updatedAt: new Date().toISOString(),
+    });
+    const directAbort = await service.abortSession({ routeId: "wx-direct" });
+    assert.equal(directAbort.session.sessionId, "running-session");
+    assert.match(directAbort.reply, /没有正在执行的任务/);
+  } finally {
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("微信 /abort 与 /stop 立即生效不排在长任务后, 去重且不破坏队列顺序", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-immediate-control-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  await mkdir(projectPath, { recursive: true });
+  const configStore = new ConfigurationStore(join(temporaryDirectory, "manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    wechat: { ...config.wechat, authorizedUserId: "wx-control" },
+  }));
+  const projectService = new ProjectService(configStore);
+  await projectService.add("demo", "演示项目", projectPath);
+  await projectService.setDefault("demo");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const queue = new DurableMessageQueue(managerDirectory, lease);
+  const sessionFile = join(projectPath, "control-session.jsonl");
+  await writeFile(sessionFile, `${JSON.stringify({ id: "control-session" })}\n`, "utf8");
+  const session = await registry.upsertSession({
+    sessionId: "control-session",
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    name: "长任务会话",
+    mode: "background",
+    state: "active",
+    lastActivityAt: new Date().toISOString(),
+  });
+  await registry.upsertInstance({
+    instanceId: "i-control",
+    pid: process.pid,
+    processBirthId: `${process.pid}:control`,
+    sessionId: session.sessionId,
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    mode: "background",
+    state: "idle",
+    heartbeatAt: new Date().toISOString(),
+  });
+  await registry.setRoute("wx-control", {
+    sessionId: session.sessionId,
+    workerInstanceId: "i-control",
+    generation: 1,
+    updatedAt: new Date().toISOString(),
+  });
+
+  let promptStarted!: () => void;
+  const started = new Promise<void>((resolveStarted) => {
+    promptStarted = resolveStarted;
+  });
+  let resolveLong!: (reply: string) => void;
+  let rejectLong!: (error: Error) => void;
+  let longRunning = false;
+  let resolvePendingPrompt: ((reply: string) => void) | undefined;
+  const promptMessages: string[] = [];
+  const stopCalls: Array<{ sessionId: string; abortRunning: boolean; instanceId?: string }> = [];
+  const abortCalls: Array<{ sessionId: string; instanceId?: string }> = [];
+  const workerManager: GatewayWorkerService = {
+    startNew: async () => { throw new Error("测试不创建会话"); },
+    resume: async () => { throw new Error("测试不恢复会话"); },
+    prompt: async (sessionId, message) => {
+      promptMessages.push(message);
+      if (message === "执行长任务") {
+        longRunning = true;
+        const snapshot = await registry.readSnapshot();
+        await registry.upsertInstance({ ...snapshot.instances["i-control"], state: "running" });
+        promptStarted();
+        return new Promise<string>((resolve, reject) => {
+          resolveLong = resolve;
+          rejectLong = reject;
+          resolvePendingPrompt = resolve;
+        });
+      }
+      return `完成: ${message}`;
+    },
+    abort: async (sessionId, instanceId) => {
+      abortCalls.push({ sessionId, ...(instanceId ? { instanceId } : {}) });
+      if (!longRunning) {
+        return false;
+      }
+      longRunning = false;
+      const snapshot = await registry.readSnapshot();
+      await registry.upsertInstance({ ...snapshot.instances["i-control"], state: "idle" });
+      resolvePendingPrompt?.("已中断长任务");
+      return true;
+    },
+    stop: async (sessionId, abortRunning = false, instanceId) => {
+      stopCalls.push({ sessionId, abortRunning, ...(instanceId ? { instanceId } : {}) });
+      if (longRunning && !abortRunning) {
+        throw new Error("不应在未授权时停止运行中的会话");
+      }
+      longRunning = false;
+      const snapshot = await registry.readSnapshot();
+      await registry.removeInstance(instanceId ?? "i-control");
+      resolvePendingPrompt?.("强制停止长任务");
+    },
+    getAvailableOwner: async (sessionId) => {
+      const snapshot = await registry.readSnapshot();
+      return Object.values(snapshot.instances).find((instance) =>
+        instance.sessionId === sessionId &&
+        instance.state !== "stale" &&
+        instance.state !== "stopping",
+      );
+    },
+    stopAll: async () => undefined,
+    listSessions: async () => [session],
+  };
+  const replies: Array<{ messageId: string; text: string }> = [];
+  const router = new GatewayCommandRouter({
+    configStore,
+    projectService,
+    workerManager,
+    registry,
+    queue,
+    lease,
+    replySink: async (_routeId, messageId, text) => {
+      replies.push({ messageId, text });
+    },
+  });
+
+  try {
+    const longPromise = router.receive({
+      messageId: "long-1",
+      senderId: "wx-control",
+      text: "执行长任务",
+    });
+    await started;
+    const secondPromise = router.receive({
+      messageId: "long-2",
+      senderId: "wx-control",
+      text: "第二条普通消息",
+    });
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+
+    const abortResult = await router.receive({
+      messageId: "abort-1",
+      senderId: "wx-control",
+      text: "/abort",
+    });
+    assert.equal(abortResult.state, "completed");
+    assert.match(replies.find((entry) => entry.messageId === "abort-1")?.text ?? "", /已中断会话/);
+    assert.equal(abortCalls.length, 1);
+    const longResult = await longPromise;
+    const secondResult = await secondPromise;
+    assert.equal(longResult.state, "completed");
+    assert.equal(secondResult.state, "completed");
+    assert.deepEqual(promptMessages, ["执行长任务", "第二条普通消息"]);
+    assert.equal(replies.some((entry) => entry.messageId === "long-2" && entry.text.includes("完成: 第二条普通消息")), true);
+
+    const duplicateAbort = await router.receive({
+      messageId: "abort-1",
+      senderId: "wx-control",
+      text: "/abort",
+    });
+    assert.equal(duplicateAbort.duplicate, true);
+    assert.equal(abortCalls.length, 1);
+
+    const idleAbort = await router.receive({
+      messageId: "abort-idle",
+      senderId: "wx-control",
+      text: "/abort",
+    });
+    assert.match(replies.find((entry) => entry.messageId === "abort-idle")?.text ?? "", /没有正在执行的任务/);
+    void idleAbort;
+
+    const snapshotBeforeBusy = await registry.readSnapshot();
+    await registry.upsertInstance({ ...snapshotBeforeBusy.instances["i-control"], state: "running" });
+    longRunning = true;
+    const busyStop = await router.receive({
+      messageId: "stop-busy",
+      senderId: "wx-control",
+      text: "/stop",
+    });
+    assert.equal(busyStop.state, "completed");
+    assert.match(replies.find((entry) => entry.messageId === "stop-busy")?.text ?? "", /拒绝普通关闭/);
+    assert.equal(stopCalls.length, 0);
+    assert.equal((await registry.readSnapshot()).routes["wx-control"].sessionId, session.sessionId);
+
+    const forcedStop = await router.receive({
+      messageId: "stop-force",
+      senderId: "wx-control",
+      text: "/stop --force",
+    });
+    assert.equal(forcedStop.state, "completed");
+    assert.match(replies.find((entry) => entry.messageId === "stop-force")?.text ?? "", /已停止并保存/);
+    assert.equal(stopCalls.length, 1);
+    assert.equal(stopCalls[0].abortRunning, true);
+    const afterForced = await registry.readSnapshot();
+    assert.equal(afterForced.routes["wx-control"], undefined);
+    assert.equal(afterForced.sessions[session.sessionId].state, "saved");
+    assert.equal(Object.values(afterForced.instances).some((instance) => instance.sessionId === session.sessionId), false);
+  } finally {
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("stopSession 对 stale/stopping 实例 fail-closed, 不直接删除 registry 记录", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-stale-stop-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  await mkdir(projectPath, { recursive: true });
+  const configStore = new ConfigurationStore(join(temporaryDirectory, "manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    wechat: { ...config.wechat, authorizedUserId: "wx-stale" },
+  }));
+  const projectService = new ProjectService(configStore);
+  await projectService.add("demo", "演示项目", projectPath);
+  await projectService.setDefault("demo");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const sessionFile = join(projectPath, "stale-session.jsonl");
+  await writeFile(sessionFile, `${JSON.stringify({ id: "stale-session" })}\n`, "utf8");
+  const session = await registry.upsertSession({
+    sessionId: "stale-session",
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    name: "断连会话",
+    mode: "ui",
+    state: "saved",
+    lastActivityAt: new Date().toISOString(),
+  });
+  await registry.upsertInstance({
+    instanceId: "i-stale",
+    pid: process.pid,
+    processBirthId: `${process.pid}:stale`,
+    sessionId: session.sessionId,
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    mode: "ui",
+    state: "stale",
+    heartbeatAt: new Date().toISOString(),
+  });
+  await registry.setRouterState({
+    mode: "smart",
+    routerSessionId: "router-session",
+    defaultTargetSessionId: session.sessionId,
+    directSessionId: session.sessionId,
+    updatedAt: new Date().toISOString(),
+  });
+  await registry.setRoute("wx-stale", {
+    sessionId: session.sessionId,
+    workerInstanceId: "i-stale",
+    generation: 1,
+    updatedAt: new Date().toISOString(),
+  });
+  let stopSucceeds = false;
+  const stopCalls: string[] = [];
+  const workerManager = {
+    startNew: async () => { throw new Error("测试不创建会话"); },
+    resume: async () => { throw new Error("测试不恢复会话"); },
+    prompt: async () => "",
+    stop: async (_sessionId: string, _abortRunning?: boolean, instanceId?: string) => {
+      stopCalls.push(instanceId ?? "");
+      if (!stopSucceeds) {
+        throw new Error("stale worker 无法确认关闭");
+      }
+      await registry.removeInstance(instanceId ?? "i-stale");
+    },
+    stopAll: async () => undefined,
+    listSessions: async () => [session],
+  } as unknown as GatewayWorkerService;
+  const service = new SessionLifecycleService({
+    configStore,
+    projectService,
+    registry,
+    workerManager,
+  });
+  try {
+    await assert.rejects(
+      service.stopSession({ sessionId: session.sessionId }),
+      (error: unknown) => error instanceof SessionLifecycleError && error.code === "stop_failed",
+    );
+    assert.deepEqual(stopCalls, ["i-stale"]);
+    const afterFailure = await registry.readSnapshot();
+    assert.ok(afterFailure.instances["i-stale"]);
+    assert.equal(afterFailure.router.defaultTargetSessionId, session.sessionId);
+    assert.equal(afterFailure.router.directSessionId, session.sessionId);
+    assert.equal(afterFailure.routes["wx-stale"].sessionId, session.sessionId);
+
+    stopSucceeds = true;
+    const stopped = await service.stopSession({ sessionId: session.sessionId });
+    assert.equal(stopped.stoppedInstances, 1);
+    const afterSuccess = await registry.readSnapshot();
+    assert.equal(afterSuccess.instances["i-stale"], undefined);
+    assert.equal(afterSuccess.router.defaultTargetSessionId, undefined);
+    assert.equal(afterSuccess.router.directSessionId, undefined);
+    assert.equal(afterSuccess.routes["wx-stale"], undefined);
+    assert.equal(afterSuccess.sessions[session.sessionId].state, "saved");
   } finally {
     await lease.release();
     await rm(temporaryDirectory, { recursive: true, force: true });

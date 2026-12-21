@@ -41,6 +41,14 @@ test("只有本轮成功决策工具回执能替代最终文本", () => {
   const receipt = { role: "toolResult", toolName: "router_dispatch", details: { acceptedTurnId: "hub-abc" } };
   assert.equal(isRouterReceipt(prompt, receipt), true);
   assert.equal(isRouterReceipt(prompt, { ...receipt, toolName: "router_ask_user" }), true);
+  for (const toolName of [
+    "router_create_session",
+    "router_resume_session",
+    "router_stop_session",
+    "router_abort_session",
+  ]) {
+    assert.equal(isRouterReceipt(prompt, { ...receipt, toolName }), true);
+  }
   assert.equal(isRouterReceipt(prompt, { ...receipt, toolName: "router_list_sessions" }), false);
   assert.equal(isRouterReceipt(prompt, { ...receipt, isError: true }), false);
   assert.equal(isRouterReceipt(prompt, { ...receipt, details: { acceptedTurnId: "other" } }), false);

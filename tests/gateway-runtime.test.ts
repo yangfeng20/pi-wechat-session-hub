@@ -751,3 +751,46 @@ test("Gateway runtime 在授权凭证不匹配时不联网并释放 lease", asyn
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test("Gateway runtime 接入会话生命周期服务, 只读查询授权项目并拒绝无活动轮次决策", async () => {
+  const fixture = await createRuntimeFixture();
+  let notifyPollStarted!: () => void;
+  const pollStarted = new Promise<void>((resolveStarted) => {
+    notifyPollStarted = resolveStarted;
+  });
+  const fetcher: typeof fetch = async (_input, init) => {
+    notifyPollStarted();
+    const signal = init?.signal as AbortSignal;
+    return new Promise<Response>((_resolveResponse, rejectResponse) => {
+      const rejectOnAbort = (): void => rejectResponse(new DOMException("已取消", "AbortError"));
+      if (signal.aborted) {
+        rejectOnAbort();
+        return;
+      }
+      signal.addEventListener("abort", rejectOnAbort, { once: true });
+    });
+  };
+  let runtime: GatewayRuntime | undefined;
+  try {
+    runtime = await GatewayRuntime.start(runtimeOptions(fixture, fetcher));
+    await pollStarted;
+    const projects = await runtime.handleExtensionRequest({
+      operation: "router_list_projects",
+      sourceSessionId: "router",
+    }) as { projects: Array<{ alias: string; displayName: string }> };
+    assert.deepEqual(projects.projects, [{ alias: "demo", displayName: "测试项目", isDefault: true }]);
+    await assert.rejects(
+      runtime.handleExtensionRequest({
+        operation: "router_create_session",
+        project: "demo",
+        task: "探索一下",
+        turnId: "no-active-turn",
+        sourceSessionId: "router",
+      }),
+      /创建会话决策未被接受/,
+    );
+  } finally {
+    await runtime?.stop().catch(() => undefined);
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});

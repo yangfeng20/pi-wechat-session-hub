@@ -1,3 +1,4 @@
+import { WorkerTurnAbortedError } from "./worker-turn.ts";
 import { isRouterReceipt } from "../router/router-context.ts";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -196,6 +197,7 @@ export class BackgroundPiWorker extends EventEmitter {
     this.setState("running");
     let accepted = false;
     let settled = false;
+    let interrupted = false;
     let assistantModelError: WorkerModelError | undefined;
     const abortController = new AbortController();
     const assistantMessages: string[] = [];
@@ -206,6 +208,10 @@ export class BackgroundPiWorker extends EventEmitter {
         return;
       }
       if (agentMessage?.role !== "assistant") {
+        return;
+      }
+      if (agentMessage.stopReason === "aborted") {
+        interrupted = true;
         return;
       }
       if (agentMessage.stopReason === "error") {
@@ -235,6 +241,7 @@ export class BackgroundPiWorker extends EventEmitter {
       accepted = true;
       await settledPromise;
       settled = true;
+      if (interrupted) throw new WorkerTurnAbortedError();
       if (assistantModelError) {
         throw assistantModelError;
       }
@@ -246,6 +253,7 @@ export class BackgroundPiWorker extends EventEmitter {
     } catch (error) {
       abortController.abort();
       await settledPromise.catch(() => undefined);
+      if (error instanceof WorkerTurnAbortedError) throw error;
       if (assistantModelError) {
         throw assistantModelError;
       }
@@ -347,6 +355,53 @@ export class BackgroundPiWorker extends EventEmitter {
       }
       throw error;
     }
+  }
+
+  /**
+   * 仅中断正在执行的 turn 并保持后台 worker 活跃。
+   *
+   * @returns 实际中断了运行中的 turn 时返回 true; 当前空闲时返回 false。
+   * @throws {PiRpcError} Pi 未确认 abort 或未在期限内回到空闲时抛出。
+   */
+  async abort(): Promise<boolean> {
+    if (this.currentState !== "running") {
+      return false;
+    }
+    await this.client.request({ type: "abort" }, this.turnTimeoutMs ?? 10000);
+    await this.waitForIdleAfterAbort(10000);
+    return true;
+  }
+
+  /**
+   * 等待 abort 后 worker 离开 running 状态, 不关闭进程。
+   *
+   * @param timeoutMs 最长等待毫秒数。
+   * @returns 已离开 running 状态时正常结束。
+   * @throws {PiRpcError} 超时后仍处于 running 时抛出。
+   */
+  private waitForIdleAfterAbort(timeoutMs: number): Promise<void> {
+    if (this.currentState !== "running") {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolveIdle, rejectIdle) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.off("state_change", onStateChange);
+      };
+      const onStateChange = (state: WorkerState): void => {
+        if (state === "running") {
+          return;
+        }
+        cleanup();
+        resolveIdle();
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        rejectIdle(new PiRpcError("后台 Pi session 未在期限内确认中断。"));
+      }, timeoutMs);
+      timer.unref();
+      this.on("state_change", onStateChange);
+    });
   }
 
   /**

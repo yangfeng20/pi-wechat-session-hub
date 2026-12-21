@@ -9,7 +9,7 @@ import {
   buildRouterTurnEnvelope,
   classifyRouterIntent,
 } from "../src/router/intent-router.ts";
-import { SmartRouterService } from "../src/router/smart-router-service.ts";
+import { SmartRouterService, type RouterPlan } from "../src/router/smart-router-service.ts";
 import { WorkerModelError } from "../src/runtime/worker-model.ts";
 
 const routerSession = {
@@ -284,4 +284,142 @@ test("router_direct 与模型指令失败不回退重投, 仅业务轮次允许�
   const business = createFailingService();
   await business.service.promptRouterTurn("继续排查短链问题");
   assert.equal(business.getCalls(), 2, "业务轮次允许一次可恢复兜底重试");
+});
+
+test("路由固定规则暴露会话生命周期工具并强调项目与强制关闭边界", () => {
+  const prompt = buildRouterPrompt();
+  for (const tool of [
+    "router_list_projects",
+    "router_create_session",
+    "router_resume_session",
+    "router_stop_session",
+    "router_abort_session",
+  ]) {
+    assert.match(prompt, new RegExp(tool));
+  }
+  assert.match(prompt, /禁止猜路径/);
+  assert.match(prompt, /只有用户明确说强制关闭/);
+  assert.match(prompt, /不能关闭路由入口自身/);
+  assert.match(prompt, /不能中断路由入口自身/);
+});
+
+test("生命周期决策只接受合法字段并拒绝重复、路径、空任务和路由入口", async () => {
+  const run = async (
+    text: string,
+    check: (current: SmartRouterService, turnId: string) => void,
+  ): Promise<RouterPlan> => {
+    const { service } = createDecisionService(async (message, current) => {
+      const turnId = (message.match(/\[HUB_ROUTING_TURN:([^\]]+)\]/) ?? [])[1] ?? "";
+      check(current, turnId);
+      return "决策已提交";
+    });
+    return service.planRouterTurn(text, "turn-life", text);
+  };
+  const createdAt = 1;
+
+  const createPlan = await run("创建一个前台会话, 探索一下微信会话记录查询", (current, turnId) => {
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "D:/demo", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "demo", task: "   ", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "demo", mode: "terminal" as never, createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "demo", name: "探索", mode: "ui", task: "探索一下微信会话记录查询", createdAt,
+    }), true);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "create", turnId, projectAlias: "demo", createdAt,
+    }), false);
+  });
+  assert.equal(createPlan.kind, "create");
+  if (createPlan.kind === "create") {
+    assert.equal(createPlan.decision.projectAlias, "demo");
+    assert.equal(createPlan.decision.mode, "ui");
+    assert.equal(createPlan.decision.task, "探索一下微信会话记录查询");
+  }
+
+  const resumePlan = await run("恢复短链会话继续排查", (current, turnId) => {
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "resume", turnId, sessionId: "router-1", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "resume", turnId, sessionId: "shortlink", task: " ", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "resume", turnId, sessionId: "shortlink", task: "继续排查", createdAt,
+    }), true);
+  });
+  assert.equal(resumePlan.kind, "resume");
+
+  const stopPlan = await run("强制关闭短链会话", (current, turnId) => {
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "stop", turnId, sessionId: "router-1", force: true, createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "stop", turnId, sessionId: "shortlink", force: "yes" as never, createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "stop", turnId, sessionId: "shortlink", force: true, createdAt,
+    }), true);
+  });
+  assert.equal(stopPlan.kind, "stop");
+
+  const abortPlan = await run("中断当前任务", (current, turnId) => {
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "abort", turnId, sessionId: "router-1", createdAt,
+    }), false);
+    assert.equal(current.recordDecision("router-1", turnId, {
+      kind: "abort", turnId, createdAt,
+    }), true);
+  });
+  assert.equal(abortPlan.kind, "abort");
+  if (abortPlan.kind === "abort") {
+    assert.equal(abortPlan.decision.sessionId, undefined);
+  }
+});
+
+test("扩展 IPC 受控工具提交生命周期决策并只读列出授权项目", async () => {
+  let recorded: Record<string, unknown> | undefined;
+  const smartRouter = {
+    recordDecision: (_source: string, _turnId: string, decision: Record<string, unknown>) => {
+      recorded = decision;
+      return true;
+    },
+    recordToolCall: () => undefined,
+  };
+  const lifecycle = {
+    listProjects: async () => ({
+      defaultProject: "demo",
+      projects: [{ alias: "demo", displayName: "演示项目", isDefault: true }],
+    }),
+  };
+  const response = await GatewayRuntime.prototype.handleExtensionRequest.call(
+    { smartRouter, sessionLifecycle: lifecycle } as never,
+    {
+      operation: "router_create_session",
+      project: "demo",
+      name: "探索",
+      mode: "ui",
+      task: "探索一下微信会话记录查询",
+      turnId: "turn-ipc",
+      sourceSessionId: "router-1",
+    },
+  ) as { accepted?: boolean };
+  assert.equal(response.accepted, true);
+  assert.equal(recorded?.kind, "create");
+  assert.equal(recorded?.projectAlias, "demo");
+  assert.equal(recorded?.mode, "ui");
+  assert.equal(recorded?.task, "探索一下微信会话记录查询");
+
+  const projects = await GatewayRuntime.prototype.handleExtensionRequest.call(
+    { smartRouter, sessionLifecycle: lifecycle } as never,
+    { operation: "router_list_projects", sourceSessionId: "router-1" },
+  ) as { projects: Array<{ alias: string }> };
+  assert.deepEqual(projects.projects.map((entry) => entry.alias), ["demo"]);
 });

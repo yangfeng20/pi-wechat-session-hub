@@ -1,3 +1,4 @@
+import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
 import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { createInterface } from "node:readline";
@@ -24,6 +25,10 @@ import { UiWorkerManagerError } from "../runtime/ui-worker-manager.ts";
 import type { NotificationService } from "./notification/notification-service.ts";
 import { RouterPromptError, SmartRouterService } from "../router/smart-router-service.ts";
 import type { RouterCoordinator } from "../router/router-coordinator.ts";
+import {
+  SessionLifecycleError,
+} from "./session-lifecycle.ts";
+import { SessionLifecycleService } from "./session-lifecycle-service.ts";
 import { ReviewService, formatPendingReviews, matchReview, parseReviewDecision, reviewSelector } from "../review/service.ts";
 import { ReviewStoreError } from "../review/store.ts";
 import {
@@ -112,6 +117,7 @@ export class GatewayCommandRouter {
   private readonly notificationService?: NotificationService;
   private readonly smartRouter?: SmartRouterService;
   private readonly routerCoordinator?: RouterCoordinator;
+  private readonly sessionLifecycle: SessionLifecycleService;
   private readonly reviewService?: ReviewService;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
   private readonly longRunningNoticeMs: number;
@@ -133,6 +139,7 @@ export class GatewayCommandRouter {
     notificationService?: NotificationService;
     smartRouter?: SmartRouterService;
     routerCoordinator?: RouterCoordinator;
+    sessionLifecycle?: SessionLifecycleService;
     reviewService?: ReviewService;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
     longRunningNoticeMs?: number;
@@ -148,6 +155,12 @@ export class GatewayCommandRouter {
     this.notificationService = options.notificationService;
     this.smartRouter = options.smartRouter;
     this.routerCoordinator = options.routerCoordinator;
+    this.sessionLifecycle = options.sessionLifecycle ?? new SessionLifecycleService({
+      configStore: options.configStore,
+      projectService: options.projectService,
+      registry: options.registry,
+      workerManager: options.workerManager,
+    });
     this.reviewService = options.reviewService;
     this.uiModeCapability = options.uiModeCapability;
     this.longRunningNoticeMs = options.longRunningNoticeMs ?? LONG_RUNNING_NOTICE_MS;
@@ -228,6 +241,9 @@ export class GatewayCommandRouter {
         message.replyContext,
       );
     }
+    if (command.kind === "stop" || command.kind === "abort") {
+      return this.handleImmediateControl(routeId, message, command, config);
+    }
     const result = await this.queue.dispatch(
       routeId,
       message.messageId,
@@ -299,6 +315,9 @@ export class GatewayCommandRouter {
         message.replyContext,
       );
     }
+    if (command.kind === "stop" || command.kind === "abort") {
+      return this.handleImmediateControl(routeId, message, command, config);
+    }
     if (command.kind === "renew") {
       return this.renewNotificationChannel(routeId, message, config);
     }
@@ -315,6 +334,53 @@ export class GatewayCommandRouter {
       messageId: message.messageId,
       state: enqueued.item.state,
       duplicate: enqueued.duplicate,
+    };
+  }
+
+  /**
+   * 在当前 route 队列等待长任务时立即处理 /stop 与 /abort。
+   *
+   * 控制消息使用 durable queue 的持久去重索引登记 messageId, 重复消息或重启后不会重放;
+   * 其他普通消息仍按原 FIFO 顺序处理, 不改变队列顺序。
+   *
+   * @param routeId 微信 route ID。
+   * @param message 原始入站消息。
+   * @param command 已解析的控制命令。
+   * @param config 当前配置快照。
+   * @returns 控制命令处理结果。
+   */
+  private async handleImmediateControl(
+    routeId: string,
+    message: InboundGatewayMessage,
+    command: Extract<ReturnType<typeof parseGatewayCommand>, { kind: "stop" | "abort" }>,
+    config: ManagerConfiguration,
+  ): Promise<GatewayReceiveResult> {
+    const claim = await this.queue.recordControlMessage(routeId, message.messageId);
+    if (claim.duplicate) {
+      const reply = "该控制消息已处理, 不重复执行。";
+      return {
+        messageId: message.messageId,
+        state: "completed",
+        duplicate: true,
+        ...(this.replySink ? {} : { reply }),
+      };
+    }
+    let reply: string;
+    try {
+      reply = await this.processCommand(routeId, command, config, message.messageId);
+    } catch (error) {
+      reply = error instanceof SessionLifecycleError
+        ? error.message
+        : "控制命令处理失败, 未确认执行结果。";
+    }
+    if (this.replySink) {
+      await this.replySink(routeId, message.messageId, reply, message.replyContext);
+    }
+    return {
+      messageId: message.messageId,
+      state: "completed",
+      duplicate: false,
+      ...(this.replySink ? {} : { reply }),
     };
   }
 
@@ -677,30 +743,17 @@ export class GatewayCommandRouter {
       return "尚未设置 defaultProject。请先通过 /projects default <alias> 选择项目。";
     }
 
-    const oldSnapshot = await this.registry.readSnapshot();
-    const oldRoute = Object.hasOwn(oldSnapshot.routes, routeId)
-      ? oldSnapshot.routes[routeId]
-      : undefined;
-    const session = await this.workerManager.startNew(alias, name, requestedMode);
-    const newSnapshot = await this.registry.readSnapshot();
-    const indexedSession = newSnapshot.sessions[session.sessionId];
-    const owner = this.workerManager.getAvailableOwner
-      ? await this.workerManager.getAvailableOwner(session.sessionId)
-      : selectRouteOwner(newSnapshot, session.sessionId, indexedSession?.mode ?? session.mode);
-    if (!owner) {
-      await this.workerManager.stop(session.sessionId).catch(() => undefined);
-      throw new BackgroundWorkerManagerError(
-        "worker_not_found",
-        "Pi worker 已启动, 但 registry 未登记 owner; 已尝试优雅停止。",
-      );
-    }
-
-    const stateText = indexedSession?.state === "pending" ? "待首次对话后落盘" : "活跃";
+    const result = await this.sessionLifecycle.createSession({
+      projectAlias: alias,
+      name,
+      mode: requestedMode,
+      routeId,
+    });
+    const indexedSession = result.session;
+    const stateText = indexedSession.state === "pending" ? "待首次对话后落盘" : "活跃";
     const modeText = requestedMode === "ui" ? "可见 UI" : "后台";
-    const sessionLabel = indexedSession?.name ?? `#${indexedSession?.publicIndex ?? "?"}`;
-    const routerStatus = await this.smartRouter?.status();
-    if (routerStatus?.mode === "smart") {
-      await this.smartRouter!.setDefaultTarget(session.sessionId);
+    const sessionLabel = indexedSession.name ?? `#${indexedSession.publicIndex ?? "?"}`;
+    if (result.smartMode) {
       return [
         `**已创建会话** ${sessionLabel}`,
         `项目：${alias}`,
@@ -708,18 +761,6 @@ export class GatewayCommandRouter {
         `状态：${stateText}`,
         "已设为智能路由的默认工作目标, 微信入口仍保持在智能路由会话。",
       ].join("\n\n");
-    }
-
-    try {
-      await this.registry.setRoute(routeId, {
-        sessionId: session.sessionId,
-        workerInstanceId: owner.instanceId,
-        generation: (oldRoute?.generation ?? 0) + 1,
-        updatedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      await this.workerManager.stop(session.sessionId).catch(() => undefined);
-      throw error;
     }
     return [
       `**已创建会话** ${sessionLabel}`,
@@ -961,32 +1002,18 @@ export class GatewayCommandRouter {
     routeId: string,
     selector: string,
   ): Promise<string> {
-    const session = await this.resolveSessionSelector(selector);
-    const routerStatus = await this.smartRouter?.status();
-    if (routerStatus?.mode === "smart") {
-      await this.smartRouter!.setDefaultTarget(session.sessionId);
+    const previousRoute = (await this.registry.readSnapshot()).routes[routeId];
+    const result = await this.sessionLifecycle.resumeSession({
+      selector,
+      routeId,
+    });
+    const session = result.session;
+    const owner = result.owner;
+    if (result.smartMode) {
       return `智能路由默认工作目标已切换为 #${session.publicIndex ?? "?"} ${session.name ?? "未命名"}。微信入口仍保持在智能路由会话。`;
     }
-    const previousRoute = (await this.registry.readSnapshot()).routes[routeId];
-    await this.workerManager.resume(session.sessionId);
-    const snapshot = await this.registry.readSnapshot();
-    const owner = this.workerManager.getAvailableOwner
-      ? await this.workerManager.getAvailableOwner(session.sessionId)
-      : selectRouteOwner(snapshot, session.sessionId, snapshot.sessions[session.sessionId]?.mode ?? session.mode);
-    if (!owner) {
-      throw new BackgroundWorkerManagerError(
-        "worker_not_found",
-        "Pi session 已启动, 但 registry 未找到 owner。",
-      );
-    }
-    await this.registry.setRoute(routeId, {
-      sessionId: session.sessionId,
-      workerInstanceId: owner.instanceId,
-      generation: (Object.hasOwn(snapshot.routes, routeId) ? snapshot.routes[routeId].generation : 0) + 1,
-      updatedAt: new Date().toISOString(),
-    });
     const confirmation = `已恢复会话 #${session.publicIndex ?? "?"} ${session.name ?? "未命名"} (${session.projectAlias})。`;
-    if (previousRoute?.sessionId === session.sessionId || owner.state !== "idle") {
+    if (previousRoute?.sessionId === session.sessionId || owner?.state !== "idle") {
       return confirmation;
     }
     const latestFailure = await readLatestFailure(session.sessionFile);
@@ -1104,30 +1131,32 @@ export class GatewayCommandRouter {
    * @param selector 可选 session ID 前缀或名称。
    * @returns 停止结果。
    */
-  private async handleStop(routeId: string, selector: string | undefined): Promise<string> {
-    const snapshot = await this.registry.readSnapshot();
-    const binding = Object.hasOwn(snapshot.routes, routeId)
-      ? snapshot.routes[routeId]
-      : undefined;
-    const session = selector
-      ? await this.resolveSessionSelector(selector)
-      : binding && Object.hasOwn(snapshot.sessions, binding.sessionId)
-        ? snapshot.sessions[binding.sessionId]
-        : undefined;
-    if (!session) {
-      return "当前 route 没有活跃 session; 可使用 /sessions 查看列表。";
-    }
-    const routeOwner = binding?.sessionId === session.sessionId
-      ? binding.workerInstanceId
-      : selectRouteOwner(snapshot, session.sessionId, session.mode)?.instanceId;
-    await this.workerManager.stop(session.sessionId, false, routeOwner);
-    if (binding?.sessionId === session.sessionId) {
-      await this.registry.setRoute(routeId, null);
-    }
-    const stoppedSession = (await this.registry.readSnapshot()).sessions[session.sessionId];
-    return stoppedSession?.state === "pending"
-      ? `会话 #${session.publicIndex ?? "?"} 已停止, 但尚无 transcript 文件, 因此不能恢复。`
-      : `会话 #${session.publicIndex ?? "?"} 已停止并保存。`;
+  private async handleStop(
+    routeId: string,
+    selector: string | undefined,
+    force = false,
+  ): Promise<string> {
+    const result = await this.sessionLifecycle.stopSession({
+      ...(selector ? { selector } : {}),
+      routeId,
+      force,
+    });
+    return result.reply;
+  }
+
+  /**
+   * 仅中断目标会话正在执行的任务并保留会话活跃。
+   *
+   * @param routeId 微信 route ID。
+   * @param selector 可选会话索引或名称。
+   * @returns 中断结果。
+   */
+  private async handleAbort(routeId: string, selector: string | undefined): Promise<string> {
+    const result = await this.sessionLifecycle.abortSession({
+      ...(selector ? { selector } : {}),
+      routeId,
+    });
+    return result.reply;
   }
 
   /**
@@ -1165,7 +1194,12 @@ export class GatewayCommandRouter {
     if (!worker || worker.state === "stale" || worker.state === "stopping") {
       return "当前 route 没有可用的 Pi worker; 请使用 /resume <索引> 重连。";
     }
-    return this.workerManager.prompt(binding.sessionId, text, binding.workerInstanceId);
+    try {
+      return await this.workerManager.prompt(binding.sessionId, text, binding.workerInstanceId);
+    } catch (error) {
+      if (error instanceof WorkerTurnAbortedError) return error.message;
+      throw error;
+    }
   }
 
   /**
@@ -1386,7 +1420,9 @@ export class GatewayCommandRouter {
         case "last":
           return await this.handleLast(routeId, command.selector, config);
         case "stop":
-          return await this.handleStop(routeId, command.selector);
+          return await this.handleStop(routeId, command.selector, command.force === true);
+        case "abort":
+          return await this.handleAbort(routeId, command.selector);
         case "retry":
           return "`/retry` 需要由 queue 控制面直接处理, 不能作为普通 FIFO 消息执行。";
         case "prompt":
@@ -1399,7 +1435,8 @@ export class GatewayCommandRouter {
         error instanceof UiWorkerManagerError ||
         error instanceof DurableQueueError ||
         error instanceof WorkerModelError ||
-        error instanceof RouterPromptError
+        error instanceof RouterPromptError ||
+        error instanceof SessionLifecycleError
       ) {
         return error.message;
       }
@@ -2083,7 +2120,8 @@ const GATEWAY_HELP_TEXT = [
   "- `/sessions [--project <别名>] [--state active|saved|pending|all]`",
   "- `/resume <索引或名称>` 切换会话",
   "- `/last [索引或名称]` 只读查看最近一轮对话",
-  "- `/stop [索引或名称]` 停止会话",
+  "- `/stop [索引或名称] [--force]` 关闭会话; 忙碌时仅用户明确 `--force` 才中断后关闭",
+  "- `/abort [索引或名称]` 仅中断正在执行的任务并保留会话活跃",
   "",
   "**项目命令**",
   "- `/projects` 列出已登记项目",

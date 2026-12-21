@@ -212,3 +212,89 @@ test("后台路由按指定 session 检查模型、切换并回读, 拒绝其他
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
 });
+
+/**
+ * 可中断 fake RPC 进程: prompt 为 hang 时保持 running 直到 abort, 随后仍可继续使用。
+ */
+const ABORTABLE_RPC_SCRIPT = [
+  'let buffer = "";',
+  'let hanging = undefined;',
+  'function send(record) { process.stdout.write(JSON.stringify(record) + String.fromCharCode(10)); }',
+  'function handle(command) {',
+  '  if (command.type === "get_state") { send({ type: "response", id: command.id, command: command.type, success: true, data: { sessionId: "fake-abort-session", sessionFile: "C:/fake-abort-session.jsonl" } }); return; }',
+  '  if (command.type === "set_session_name") { send({ type: "response", id: command.id, command: command.type, success: true }); return; }',
+  '  if (command.type === "prompt") { send({ type: "response", id: command.id, command: command.type, success: true, data: { disposition: "started" } }); if (command.message === "hang") { hanging = command.id; return; } send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "回复: " + command.message }] } }); send({ type: "agent_settled" }); return; }',
+  '  if (command.type === "abort") { send({ type: "response", id: command.id, command: command.type, success: true }); if (hanging) { hanging = undefined; send({ type: "message_end", message: { role: "assistant", stopReason: "aborted", content: [] } }); send({ type: "agent_settled" }); } return; }',
+  '  send({ type: "response", id: command.id, command: command.type, success: false, error: "unknown" });',
+  '}',
+  'process.stdin.setEncoding("utf8");',
+  'process.stdin.on("data", function (chunk) {',
+  '  buffer += chunk;',
+  '  let index = buffer.indexOf(String.fromCharCode(10));',
+  '  while (index >= 0) {',
+  '    const line = buffer.slice(0, index);',
+  '    buffer = buffer.slice(index + 1);',
+  '    if (line) { void handle(JSON.parse(line)); }',
+  '    index = buffer.indexOf(String.fromCharCode(10));',
+  '  }',
+  '});',
+  'process.stdin.on("end", function () { process.exit(0); });',
+].join(String.fromCharCode(10));
+
+test("后台 worker 可仅中断运行中的 turn 并保持活跃可继续对话", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-abort-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  const configPath = join(temporaryDirectory, "manager.json");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  await mkdir(projectPath, { recursive: true });
+  const configurationStore = new ConfigurationStore(configPath);
+  await configurationStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+  }));
+  const projectService = new ProjectService(configurationStore);
+  await projectService.add("demo", "中断测试项目", projectPath);
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const workerManager = new BackgroundWorkerManager({
+    projectService,
+    registry,
+    invocation: {
+      command: process.execPath,
+      args: ["-e", ABORTABLE_RPC_SCRIPT, "--"],
+    },
+  });
+  let sessionId: string | undefined;
+  try {
+    const created = await workerManager.startNew("demo", "中断测试");
+    sessionId = created.sessionId;
+    const pending = workerManager.prompt(sessionId, "hang");
+    const deadline = Date.now() + 3000;
+    let running = false;
+    while (Date.now() < deadline) {
+      const snapshot = await registry.readSnapshot();
+      if (Object.values(snapshot.instances).some((instance) =>
+        instance.sessionId === sessionId && instance.state === "running")) {
+        running = true;
+        break;
+      }
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10));
+    }
+    assert.equal(running, true);
+    const aborted = await workerManager.abort(sessionId);
+    assert.equal(aborted, true);
+    await assert.rejects(pending, /本轮任务已中断/);
+    assert.equal(workerManager.hasWorker(sessionId), true);
+    assert.ok((await registry.readSnapshot()).sessions[sessionId]);
+    const nextReply = await workerManager.prompt(sessionId, "hello");
+    assert.equal(nextReply, "回复: hello");
+    assert.equal(await workerManager.abort(sessionId), false);
+  } finally {
+    if (sessionId) {
+      await workerManager.stop(sessionId).catch(() => undefined);
+    }
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});

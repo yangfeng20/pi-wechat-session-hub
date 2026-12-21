@@ -18,7 +18,8 @@ export type GatewayCommand =
   | { kind: "sessions"; projectAlias?: string; state: "default" | "active" | "saved" | "pending" | "all" }
   | { kind: "resume"; selector: string }
   | { kind: "last"; selector?: string }
-  | { kind: "stop"; selector?: string }
+  | { kind: "stop"; selector?: string; force?: boolean }
+  | { kind: "abort"; selector?: string }
   | { kind: "retry"; messageId: string; confirmed: boolean }
   | { kind: "watch"; all: boolean }
   | { kind: "prompt"; text: string };
@@ -117,11 +118,33 @@ export function parseGatewayCommand(text: string): GatewayCommand {
     return parseLastCommand(arguments_);
   }
   if (commandName === "stop") {
+    let selector: string | undefined;
+    let force = false;
+    for (const argument of arguments_) {
+      if (argument === "--force") {
+        if (force) {
+          throw usageError();
+        }
+        force = true;
+        continue;
+      }
+      if (argument.startsWith("--") || !argument.trim() || selector !== undefined) {
+        throw usageError();
+      }
+      selector = argument;
+    }
+    return {
+      kind: "stop",
+      ...(selector ? { selector } : {}),
+      ...(force ? { force: true } : {}),
+    };
+  }
+  if (commandName === "abort") {
     if (arguments_.length > 1 || (arguments_.length === 1 && !arguments_[0].trim())) {
       throw usageError();
     }
     return {
-      kind: "stop",
+      kind: "abort",
       ...(arguments_[0] ? { selector: arguments_[0] } : {}),
     };
   }
@@ -328,7 +351,7 @@ function extractRawArguments(input: string): string {
 }
 
 const GATEWAY_COMMAND_USAGE =
-  "用法: /new [--mode background|ui] [--project <alias>] [--name <名称>] | /sessions [--project <alias>] [--state active|saved|pending|all] | /watch [--all] | /resume <会话索引|名称> | /last [会话索引|名称] | /stop [会话索引|名称] | /retry <message-id> --confirm | /router on|off|status | /router model [list|default|previous|关键词或完整provider/id] | /status | /projects | /help";
+  "用法: /new [--mode background|ui] [--project <alias>] [--name <名称>] | /sessions [--project <alias>] [--state active|saved|pending|all] | /watch [--all] | /resume <会话索引|名称> | /last [会话索引|名称] | /stop [会话索引|名称] [--force] | /abort [会话索引|名称] | /retry <message-id> --confirm | /router on|off|status | /router model [list|default|previous|关键词或完整provider/id] | /status | /projects | /help";
 
 /**
  * 创建统一格式的 command usage 错误。

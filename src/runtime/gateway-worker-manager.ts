@@ -12,6 +12,7 @@ export interface GatewayWorkerService {
   startNew(projectAlias: string, name?: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
   resume(sessionId: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
   prompt(sessionId: string, message: string, instanceId?: string): Promise<string>;
+  abort?(sessionId: string, instanceId?: string): Promise<boolean>;
   stop(sessionId: string, abortRunning?: boolean, instanceId?: string): Promise<void>;
   getAvailableOwner?(sessionId: string, preferredInstanceId?: string): Promise<WorkerInstanceRecord | undefined>;
   inspectModels?(sessionId: string, instanceId?: string): Promise<{ current?: WorkerModel; available: WorkerModel[] }>;
@@ -101,6 +102,28 @@ export class GatewayWorkerManager implements GatewayWorkerService {
   }
 
   /**
+   * 仅中断指定 session 某个 runtime 正在执行的任务, 不关闭 runtime。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标 runtime 实例 ID。
+   * @returns 实际中断运行中的 turn 时返回 true; 当前空闲时返回 false。
+   */
+  async abort(sessionId: string, instanceId?: string): Promise<boolean> {
+    const owner = instanceId
+      ? await this.getAvailableOwner(sessionId, instanceId)
+      : await this.getAvailableOwner(sessionId);
+    if (!owner || (instanceId && owner.instanceId !== instanceId)) {
+      throw new BackgroundWorkerManagerError(
+        "worker_not_found",
+        `session ${sessionId} 当前没有可中断任务的 Pi runtime。`,
+      );
+    }
+    return owner.mode === "ui"
+      ? this.ui.abort(sessionId, owner.instanceId)
+      : this.background.abort(sessionId, owner.instanceId);
+  }
+
+  /**
    * 停止一个 session 当前的 runtime owner。
    *
    * @param sessionId Pi session ID。
@@ -110,7 +133,7 @@ export class GatewayWorkerManager implements GatewayWorkerService {
    */
   async stop(sessionId: string, abortRunning = false, instanceId?: string): Promise<void> {
     const owner = await this.getAvailableOwner(sessionId, instanceId);
-    if (!owner) {
+    if (!owner || (instanceId && owner.instanceId !== instanceId)) {
       throw new BackgroundWorkerManagerError(
         "worker_not_found",
         `session ${sessionId} 当前没有可停止的 Pi runtime。`,

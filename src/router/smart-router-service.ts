@@ -1,3 +1,4 @@
+import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
 import type { ConfigurationStore } from "../config/store.ts";
 import type { ManagerConfiguration } from "../config/types.ts";
 import { ProjectService } from "../projects/project-service.ts";
@@ -42,6 +43,10 @@ export const ROUTER_TURN_TTL_MS = 5 * 60 * 1000;
 export type RouterPlan = { notice?: string } & (
   | { kind: "dispatch"; decision: Extract<RouterDecision, { kind: "dispatch" }>; intentHint: RouterIntentHint }
   | { kind: "ask"; decision: Extract<RouterDecision, { kind: "ask" }> }
+  | { kind: "create"; decision: Extract<RouterDecision, { kind: "create" }> }
+  | { kind: "resume"; decision: Extract<RouterDecision, { kind: "resume" }> }
+  | { kind: "stop"; decision: Extract<RouterDecision, { kind: "stop" }> }
+  | { kind: "abort"; decision: Extract<RouterDecision, { kind: "abort" }> }
   | { kind: "meta"; reply: string }
   | { kind: "none"; intentHint: RouterIntentHint });
 
@@ -342,6 +347,7 @@ export class SmartRouterService {
       await this.safeConfirm(sessionId);
       return reply;
     } catch (error) {
+      if (error instanceof WorkerTurnAbortedError) throw error;
       if (!(error instanceof WorkerModelError)) {
         throw new RouterPromptError("业务处理失败, 执行结果未确认, 未切换模型或重投。");
       }
@@ -567,6 +573,7 @@ export class SmartRouterService {
     if (
       operation === "router_status" ||
       operation === "router_sessions" ||
+      operation === "router_list_projects" ||
       operation === "router_set_default" ||
       operation === "review_list" ||
       operation === "review_get" ||
@@ -608,6 +615,7 @@ export class SmartRouterService {
       return false;
     }
     if (decision.turnId !== turnId) return false;
+    let normalized: RouterDecision;
     if (decision.kind === "dispatch") {
       if (
         typeof decision.message !== "string" || !decision.message.trim() ||
@@ -619,14 +627,96 @@ export class SmartRouterService {
       }
       turn.dispatched = true;
       turn.dispatchSessionId = decision.sessionId;
-    } else {
+      normalized = decision;
+    } else if (decision.kind === "ask") {
       if (typeof decision.question !== "string" || !decision.question.trim()) {
         return false;
       }
       turn.asked = true;
       turn.askQuestion = decision.question;
+      normalized = decision;
+    } else if (decision.kind === "create") {
+      const rawCreate = decision as typeof decision & { project?: unknown; initialTask?: unknown; message?: unknown };
+      const rawProject = typeof decision.projectAlias === "string" ? decision.projectAlias : rawCreate.project;
+      const projectAlias = typeof rawProject === "string" ? rawProject.trim() : "";
+      if (!projectAlias || /[\\/]|^\.\.?$/u.test(projectAlias)) {
+        return false;
+      }
+      const name = typeof decision.name === "string" ? decision.name.trim() : decision.name;
+      if (name !== undefined && (typeof name !== "string" || !name || name.length > 100)) {
+        return false;
+      }
+      if (decision.mode !== undefined && decision.mode !== "background" && decision.mode !== "ui") {
+        return false;
+      }
+      const rawTask = decision.task !== undefined ? decision.task : rawCreate.initialTask ?? rawCreate.message;
+      const task = typeof rawTask === "string" ? rawTask.trim() : rawTask;
+      if (task !== undefined && (typeof task !== "string" || !task)) {
+        return false;
+      }
+      normalized = {
+        kind: "create",
+        turnId,
+        projectAlias,
+        ...(name ? { name } : {}),
+        ...(decision.mode ? { mode: decision.mode } : {}),
+        ...(task ? { task } : {}),
+        createdAt: decision.createdAt,
+      };
+    } else if (decision.kind === "resume") {
+      const sessionId = typeof decision.sessionId === "string" ? decision.sessionId.trim() : "";
+      if (!sessionId || sessionId === turn.routerSessionId) {
+        return false;
+      }
+      const rawResume = decision as typeof decision & { initialTask?: unknown; message?: unknown };
+      const rawTask = decision.task !== undefined ? decision.task : rawResume.initialTask ?? rawResume.message;
+      const task = typeof rawTask === "string" ? rawTask.trim() : rawTask;
+      if (task !== undefined && (typeof task !== "string" || !task)) {
+        return false;
+      }
+      normalized = {
+        kind: "resume",
+        turnId,
+        sessionId,
+        ...(task ? { task } : {}),
+        createdAt: decision.createdAt,
+      };
+    } else if (decision.kind === "stop") {
+      const sessionId = typeof decision.sessionId === "string" ? decision.sessionId.trim() : "";
+      if (!sessionId || sessionId === turn.routerSessionId) {
+        return false;
+      }
+      if (decision.force !== undefined && typeof decision.force !== "boolean") {
+        return false;
+      }
+      normalized = {
+        kind: "stop",
+        turnId,
+        sessionId,
+        force: decision.force === true,
+        createdAt: decision.createdAt,
+      };
+    } else if (decision.kind === "abort") {
+      if (decision.sessionId !== undefined && typeof decision.sessionId !== "string") {
+        return false;
+      }
+      const sessionId = typeof decision.sessionId === "string" ? decision.sessionId.trim() : undefined;
+      if (decision.sessionId !== undefined && !sessionId) {
+        return false;
+      }
+      if (sessionId && sessionId === turn.routerSessionId) {
+        return false;
+      }
+      normalized = {
+        kind: "abort",
+        turnId,
+        ...(sessionId ? { sessionId } : {}),
+        createdAt: decision.createdAt,
+      };
+    } else {
+      return false;
     }
-    turn.decision = decision;
+    turn.decision = normalized;
     turn.routerToolUsed = true;
     return true;
   }
@@ -678,11 +768,8 @@ export class SmartRouterService {
       return notice ? { ...plan, notice } : plan;
     } catch (error) {
       const completed = this.finishTurn(routerSession.sessionId, turnId);
-      if (completed.decision?.kind === "dispatch") {
-        return { kind: "dispatch", decision: completed.decision, intentHint };
-      }
-      if (completed.decision?.kind === "ask") {
-        return { kind: "ask", decision: completed.decision };
+      if (completed.decision) {
+        return toDecisionPlan(completed.decision, intentHint);
       }
       throw error;
     }
@@ -704,11 +791,8 @@ export class SmartRouterService {
     reply: string,
   ): RouterPlan {
     const completed = this.finishTurn(routerSessionId, turnId);
-    if (completed.decision?.kind === "dispatch") {
-      return { kind: "dispatch", decision: completed.decision, intentHint };
-    }
-    if (completed.decision?.kind === "ask") {
-      return { kind: "ask", decision: completed.decision };
+    if (completed.decision) {
+      return toDecisionPlan(completed.decision, intentHint);
     }
     if (intentHint === "router_direct" || (intentHint === "followup" && completed.routerToolUsed && reply.trim())) {
       return { kind: "meta", reply };
@@ -907,12 +991,37 @@ export class SmartRouterService {
   }
 }
 
+function toDecisionPlan(decision: RouterDecision, intentHint: RouterIntentHint): RouterPlan {
+  switch (decision.kind) {
+    case "dispatch":
+      return { kind: "dispatch", decision, intentHint };
+    case "ask":
+      return { kind: "ask", decision };
+    case "create":
+      return { kind: "create", decision };
+    case "resume":
+      return { kind: "resume", decision };
+    case "stop":
+      return { kind: "stop", decision };
+    case "abort":
+      return { kind: "abort", decision };
+  }
+}
+
 function resolveRouterTurnReply(turn: RouterTurnSnapshot, routerReply: string): string {
   if (turn.dispatched) {
     return turn.dispatchReply ?? routerReply;
   }
   if (turn.asked) {
     return turn.askQuestion ?? routerReply;
+  }
+  if (
+    turn.decision?.kind === "create" ||
+    turn.decision?.kind === "resume" ||
+    turn.decision?.kind === "stop" ||
+    turn.decision?.kind === "abort"
+  ) {
+    return "会话管理决策已记录。";
   }
   if (turn.intentHint === "router_direct" && turn.routerToolUsed) {
     return routerReply;

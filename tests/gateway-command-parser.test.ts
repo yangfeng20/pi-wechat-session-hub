@@ -125,3 +125,16 @@ test("解析 /router model 子命令并保留完整 provider/id", () => {
   });
   assert.throws(() => parseGatewayCommand("/router model 能换成混元吗"), GatewayCommandParseError);
 });
+
+test("解析 /abort 与 /stop --force 生命周期命令", () => {
+  assert.deepEqual(parseGatewayCommand("/abort"), { kind: "abort" });
+  assert.deepEqual(parseGatewayCommand("/abort 3"), { kind: "abort", selector: "3" });
+  assert.deepEqual(parseGatewayCommand('/abort "短链排查"'), { kind: "abort", selector: "短链排查" });
+  assert.deepEqual(parseGatewayCommand("/stop"), { kind: "stop" });
+  assert.deepEqual(parseGatewayCommand("/stop 3"), { kind: "stop", selector: "3" });
+  assert.deepEqual(parseGatewayCommand("/stop 3 --force"), { kind: "stop", selector: "3", force: true });
+  assert.deepEqual(parseGatewayCommand("/stop --force"), { kind: "stop", force: true });
+  assert.throws(() => parseGatewayCommand("/abort 1 2"), GatewayCommandParseError);
+  assert.throws(() => parseGatewayCommand("/stop --force --force"), GatewayCommandParseError);
+  assert.throws(() => parseGatewayCommand("/stop --unknown"), GatewayCommandParseError);
+});

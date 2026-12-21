@@ -1,3 +1,4 @@
+import { WorkerTurnAbortedError } from "./worker-turn.ts";
 import { realpathSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -227,6 +228,7 @@ export class UiWorkerManager {
     }
     try {
       const response = await connection.request("prompt", { message });
+      if (isRecord(response) && response.interrupted === true) throw new WorkerTurnAbortedError();
       if (!isRecord(response) || typeof response.reply !== "string") {
         throw new UiWorkerManagerError("registry_inconsistent", "UI worker 没有返回有效的最终 assistant 文本。 ");
       }
@@ -369,6 +371,76 @@ export class UiWorkerManager {
         throw new UiWorkerManagerError("worker_busy", "UI Pi turn 正在运行; 拒绝在 turn 中读取或切换模型。 ");
       }
       throw new UiWorkerManagerError("worker_not_found", "UI worker IPC 已断开; 不会改用 background writer。 ");
+    }
+  }
+
+  /**
+   * 仅中断指定 UI session 正在执行的 turn, 保持 UI tab 和连接活跃。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标 UI worker 实例 ID。
+   * @returns 实际中断运行中的 turn 时返回 true; 当前空闲时返回 false。
+   * @throws {UiWorkerManagerError} 目标 worker 不存在或未连接时抛出。
+   */
+  async abort(sessionId: string, instanceId?: string): Promise<boolean> {
+    const snapshot = await this.options.registry.readSnapshot();
+    const instance = instanceId
+      ? snapshot.instances[instanceId]
+      : [...Object.values(snapshot.instances)].reverse().find((candidate) =>
+          candidate.sessionId === sessionId && candidate.mode === "ui" &&
+          candidate.state !== "stale" && candidate.state !== "stopping" &&
+          this.connections.has(candidate.instanceId),
+        );
+    if (
+      !instance ||
+      instance.sessionId !== sessionId ||
+      instance.mode !== "ui" ||
+      instance.state === "stale" ||
+      instance.state === "stopping"
+    ) {
+      throw new UiWorkerManagerError("worker_not_found", `session ${sessionId} 没有指定的活跃 UI worker。`);
+    }
+    if (instance.state !== "running") {
+      return false;
+    }
+    const connection = this.connections.get(instance.instanceId);
+    if (!connection) {
+      throw new UiWorkerManagerError("worker_not_found", "UI worker IPC 已断开; 拒绝假设任务已中断。 ");
+    }
+    const timeoutMs = this.options.shutdownTimeoutMs ?? 10000;
+    try {
+      await connection.request("abort", { timeoutMs }, timeoutMs + 1000);
+    } catch (error) {
+      if (error instanceof UiWorkerManagerError) {
+        throw error;
+      }
+      throw new UiWorkerManagerError("worker_busy", "UI worker 未确认中断, 任务可能仍在运行。 ");
+    }
+    if (!await this.waitForInstanceNotRunning(instance.instanceId, timeoutMs)) {
+      throw new UiWorkerManagerError("worker_busy", "UI worker 未确认中断完成, 任务可能仍在运行。 ");
+    }
+    return true;
+  }
+
+  /**
+   * 等待 UI worker 实例离开 running 状态, 避免 abort 在 agent 尚未 settle 时提前确认。
+   *
+   * @param instanceId UI worker 实例 ID。
+   * @param timeoutMs 最长等待毫秒数。
+   * @returns 实例不再处于 running 或已被移除时返回 true。
+   */
+  private async waitForInstanceNotRunning(instanceId: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const snapshot = await this.options.registry.readSnapshot();
+      const instance = snapshot.instances[instanceId];
+      if (!instance || instance.state !== "running") {
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 20));
     }
   }
 

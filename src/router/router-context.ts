@@ -49,10 +49,20 @@ export function parseRouterTurnId(prompt: string): string | undefined {
   return /^\[HUB_ROUTING_TURN:([A-Za-z0-9_-]{1,128})\](?:\r?\n|$)/u.exec(prompt)?.[1];
 }
 
+/** 受控路由轮次允许提交并终止本轮的结构化决策工具. */
+const ROUTER_DECISION_TOOLS = new Set([
+  "router_dispatch",
+  "router_ask_user",
+  "router_create_session",
+  "router_resume_session",
+  "router_stop_session",
+  "router_abort_session",
+]);
+
 /** 终止型工具不会再生成 assistant 文本. 只承认本轮成功的 Hub 决策回执. */
 export function isRouterReceipt(prompt: string, message: Record<string, unknown>): boolean {
   if (message.role !== "toolResult" || message.isError ||
-      (message.toolName !== "router_dispatch" && message.toolName !== "router_ask_user")) return false;
+      typeof message.toolName !== "string" || !ROUTER_DECISION_TOOLS.has(message.toolName)) return false;
   const turnId = parseRouterTurnId(prompt);
   return !!turnId && isRecord(message.details) && message.details.acceptedTurnId === turnId;
 }

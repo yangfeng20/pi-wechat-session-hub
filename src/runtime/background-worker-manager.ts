@@ -328,6 +328,33 @@ export class BackgroundWorkerManager {
   }
 
   /**
+   * 仅中断指定后台 session 正在执行的 turn, 保持 worker 和 session 活跃。
+   *
+   * @param sessionId Pi session ID。
+   * @param instanceId 可选的目标实例 ID, 用于防止中断到其他 runtime。
+   * @returns 实际中断运行中的 turn 时返回 true; 当前空闲时返回 false。
+   * @throws {BackgroundWorkerManagerError} 目标 worker 不存在或 session 不匹配时抛出。
+   * @throws {PiRpcError} Pi 未确认中断时抛出。
+   */
+  async abort(sessionId: string, instanceId?: string): Promise<boolean> {
+    const worker = this.workers.get(sessionId);
+    if (
+      !worker ||
+      worker.info.sessionId !== sessionId ||
+      (instanceId !== undefined && worker.info.instanceId !== instanceId)
+    ) {
+      throw new BackgroundWorkerManagerError(
+        "worker_not_found",
+        `session ${sessionId} 没有可中断任务的后台 worker。`,
+      );
+    }
+    if (worker.state !== "running") {
+      return false;
+    }
+    return worker.abort();
+  }
+
+  /**
    * 优雅停止后台 worker, 保留 Pi session 文件与索引。
    *
    * @param sessionId Pi session ID。

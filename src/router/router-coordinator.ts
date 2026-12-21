@@ -1,8 +1,19 @@
+import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
 import { randomUUID } from "node:crypto";
 import type { ConfigurationStore } from "../config/store.ts";
+import { ProjectServiceError } from "../projects/project-service.ts";
 import type { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { RegistrySnapshot, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
+import { BackgroundWorkerManagerError } from "../runtime/background-worker-manager.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
+import { UiWorkerManagerError } from "../runtime/ui-worker-manager.ts";
+import {
+  formatLifecycleSession,
+  hasExplicitForceIntent,
+  resolveExplicitLifecycleIndex,
+  SessionLifecycleError,
+} from "../gateway/session-lifecycle.ts";
+import type { SessionLifecycleService } from "../gateway/session-lifecycle-service.ts";
 import type { RouterEnvelopeContext } from "./intent-router.ts";
 import { excerpt } from "./session-topics.ts";
 import { parseModelSelectionReply } from "./model-intent.ts";
@@ -54,6 +65,7 @@ export class RouterCoordinator {
     registry: ManagerRegistry;
     workerManager: GatewayWorkerService;
     configStore: ConfigurationStore;
+    sessionLifecycle?: SessionLifecycleService;
   }) {}
 
   /**
@@ -163,7 +175,9 @@ export class RouterCoordinator {
       await this.finish(key, "delivered", label, undefined, input.text, "delivered", reply);
       return reply;
     } catch (error) {
-      const reason = `${label} 投递失败: ${describeFailure(error)}`;
+      const reason = error instanceof WorkerTurnAbortedError
+        ? `${label} ${error.message}`
+        : `${label} 投递失败: ${describeFailure(error)}`;
       await this.finish(key, "failed", label, reason, input.text, "failed");
       return reason;
     }
@@ -174,6 +188,9 @@ export class RouterCoordinator {
     if (plan.kind === "meta") {
       await this.finish(key, "delivered", undefined, undefined, input.text, "meta", plan.reply);
       return plan.reply;
+    }
+    if (plan.kind === "create" || plan.kind === "resume" || plan.kind === "stop" || plan.kind === "abort") {
+      return this.applyLifecyclePlan(input, key, turnId, plan);
     }
 
     const snapshot = await this.options.registry.readSnapshot();
@@ -207,6 +224,194 @@ export class RouterCoordinator {
       .map(session => ({ sessionId: session.sessionId, label: formatSession(session) }));
     return this.saveClarification(key, input.text, ask?.question ?? "目标会话不明确, 请选择工作会话:",
       candidates.map(entry => entry.label), candidates.map(entry => entry.sessionId), ask.message);
+  }
+
+  /**
+   * 执行会话创建、恢复、关闭或中断决策, 每轮只产生一次副作用。
+   *
+   * 显式索引与模型目标冲突时拒绝; 关闭会话的强制中断只采信用户原文,
+   * 不盲信模型传入的 force 参数。
+   *
+   * @param input 队列原文与标识。
+   * @param key 投递记录键。
+   * @param turnId 本轮唯一 ID。
+   * @param plan 已记录的生命周期决策计划。
+   * @returns 面向用户的最终回复。
+   */
+  private async applyLifecyclePlan(
+    input: RouterCoordinateInput,
+    key: string,
+    turnId: string,
+    plan: RouterPlan,
+  ): Promise<string> {
+    const lifecycle = this.options.sessionLifecycle;
+    if (!lifecycle) {
+      const reason = "当前 Hub 未接入会话生命周期服务, 本次未执行会话操作。";
+      await this.finish(key, "failed", undefined, reason, input.text, "failed");
+      return reason;
+    }
+    const snapshot = await this.options.registry.readSnapshot();
+    const routerSessionId = snapshot.router.routerSessionId;
+    if (plan.kind === "create") {
+      const decision = plan.decision;
+      try {
+        const result = await lifecycle.createSession({
+          projectAlias: decision.projectAlias,
+          ...(decision.name ? { name: decision.name } : {}),
+          ...(decision.mode ? { mode: decision.mode } : {}),
+          ...(decision.task ? { initialTask: decision.task } : {}),
+          routeId: input.routeId,
+        });
+        const label = formatLifecycleSession(result.session);
+        if (result.taskError) {
+          const reason = `已创建会话 ${label}, 但初始任务投递失败: ${result.taskError}; 不会自动重建或重投。`;
+          await this.finish(key, "failed", label, reason, input.text, "failed", reason);
+          return reason;
+        }
+        const effectiveMode = decision.mode ?? result.session.mode;
+        const lines = [
+          `已创建会话 ${label}`,
+          `项目：${result.session.projectAlias || decision.projectAlias}`,
+          `模式：${effectiveMode === "ui" ? "可见 UI" : "后台"}`,
+        ];
+        if (result.taskReply !== undefined) {
+          lines.push(`[${label}]\n${result.taskReply}`);
+        }
+        if (result.smartMode) {
+          lines.push("已设为智能路由的默认工作目标, 微信入口仍保持在智能路由会话。");
+        }
+        const reply = lines.join("\n\n");
+        await this.finish(key, "delivered", label, undefined, input.text, "delivered", reply);
+        return reply;
+      } catch (error) {
+        const reason = describeLifecycleFailure(error);
+        await this.finish(key, "failed", undefined, reason, input.text, "failed");
+        return reason;
+      }
+    }
+    if (plan.kind === "resume") {
+      const decision = plan.decision;
+      const conflict = this.lifecycleIndexConflict(input.text, snapshot, routerSessionId, decision.sessionId);
+      if (conflict) {
+        await this.finish(key, "failed", undefined, conflict, input.text, "failed");
+        return conflict;
+      }
+      try {
+        const result = await lifecycle.resumeSession({
+          sessionId: decision.sessionId,
+          ...(decision.task ? { initialTask: decision.task } : {}),
+          routeId: input.routeId,
+        });
+        const label = formatLifecycleSession(result.session);
+        if (result.taskError) {
+          const reason = `已恢复会话 ${label}, 但任务投递失败: ${result.taskError}; 不会重复创建或重投。`;
+          await this.finish(key, "failed", label, reason, input.text, "failed", reason);
+          return reason;
+        }
+        const lines = [
+          `已恢复会话 ${label}`,
+          `项目：${result.session.projectAlias}`,
+          `模式：${result.session.mode === "ui" ? "可见 UI" : "后台"}`,
+        ];
+        if (result.taskReply !== undefined) {
+          lines.push(`[${label}]\n${result.taskReply}`);
+        }
+        if (result.smartMode) {
+          lines.push("已设为智能路由的默认工作目标, 微信入口仍保持在智能路由会话。");
+        }
+        const reply = lines.join("\n\n");
+        await this.finish(key, "delivered", label, undefined, input.text, "delivered", reply);
+        return reply;
+      } catch (error) {
+        const reason = describeLifecycleFailure(error);
+        await this.finish(key, "failed", undefined, reason, input.text, "failed");
+        return reason;
+      }
+    }
+    if (plan.kind === "stop") {
+      const decision = plan.decision;
+      const conflict = this.lifecycleIndexConflict(input.text, snapshot, routerSessionId, decision.sessionId);
+      if (conflict) {
+        await this.finish(key, "failed", undefined, conflict, input.text, "failed");
+        return conflict;
+      }
+      const targetLabel = snapshot.sessions[decision.sessionId]
+        ? formatLifecycleSession(snapshot.sessions[decision.sessionId])
+        : undefined;
+      try {
+        const allowForce = decision.force === true && hasExplicitForceIntent(input.text, snapshot.sessions[decision.sessionId]);
+        const result = await lifecycle.stopSession({
+          sessionId: decision.sessionId,
+          routeId: input.routeId,
+          force: allowForce,
+          userMessage: input.text,
+        });
+        const label = formatLifecycleSession(result.session);
+        await this.finish(key, "delivered", label, undefined, input.text, "delivered", result.reply);
+        return result.reply;
+      } catch (error) {
+        const reason = describeLifecycleFailure(error);
+        await this.finish(key, "failed", targetLabel, reason, input.text, "failed", reason);
+        return reason;
+      }
+    }
+    if (plan.kind !== "abort") {
+      const reason = "未识别的会话生命周期决策, 未执行任何操作。";
+      await this.finish(key, "failed", undefined, reason, input.text, "failed");
+      return reason;
+    }
+    const decision = plan.decision;
+    const explicit = resolveExplicitLifecycleIndex(input.text, snapshot, routerSessionId);
+    if (explicit.conflict) {
+      await this.finish(key, "failed", undefined, explicit.conflict, input.text, "failed");
+      return explicit.conflict;
+    }
+    if (decision.sessionId && explicit.session && explicit.session.sessionId !== decision.sessionId) {
+      const conflict = `显式索引与路由决策冲突: 决策目标 ${formatLifecycleSession(snapshot.sessions[decision.sessionId] ?? { sessionId: decision.sessionId, sessionFile: "", cwd: "", projectAlias: "", mode: "background", state: "pending", lastActivityAt: "" })} 与 ${formatLifecycleSession(explicit.session)} 不一致, 未执行中断。`;
+      await this.finish(key, "failed", undefined, conflict, input.text, "failed");
+      return conflict;
+    }
+    const targetSessionId = decision.sessionId ?? explicit.session?.sessionId;
+    try {
+      const result = await lifecycle.abortSession({
+        ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+        routeId: input.routeId,
+      });
+      const label = formatLifecycleSession(result.session);
+      await this.finish(key, "delivered", label, undefined, input.text, "delivered", result.reply);
+      return result.reply;
+    } catch (error) {
+      const reason = describeLifecycleFailure(error);
+      await this.finish(key, "failed", undefined, reason, input.text, "failed", reason);
+      return reason;
+    }
+  }
+
+  /**
+   * 检查用户原文显式 # 索引是否与模型决策目标冲突。
+   *
+   * @param text 用户原文。
+   * @param snapshot registry 快照。
+   * @param routerSessionId 路由入口 ID。
+   * @param targetSessionId 模型决策目标 ID。
+   * @returns 冲突说明; 无冲突时返回 undefined。
+   */
+  private lifecycleIndexConflict(
+    text: string,
+    snapshot: RegistrySnapshot,
+    routerSessionId: string | undefined,
+    targetSessionId: string,
+  ): string | undefined {
+    const explicit = resolveExplicitLifecycleIndex(text, snapshot, routerSessionId);
+    if (explicit.conflict) {
+      return `${explicit.conflict} 未执行会话操作。`;
+    }
+    if (explicit.session && explicit.session.sessionId !== targetSessionId) {
+      const target = snapshot.sessions[targetSessionId];
+      const targetLabel = target ? formatLifecycleSession(target) : targetSessionId;
+      return `显式索引与路由决策冲突: 决策目标 ${targetLabel} 与 ${formatLifecycleSession(explicit.session)} 不一致, 未执行会话操作。`;
+    }
+    return undefined;
   }
 
   /**
@@ -573,6 +778,7 @@ export class RouterCoordinator {
     } catch (error) {
       const reason = describeFailure(error);
       await settle("failed", reason);
+      if (error instanceof WorkerTurnAbortedError) return `${label} ${error.message}`;
       return `${label} 投递失败: ${reason}`;
     }
     await settle("delivered", undefined, result);
@@ -664,10 +870,28 @@ export class RouterCoordinator {
  * @returns 中文说明。
  */
 function describeFailure(error: unknown): string {
-  if (error instanceof RouterPromptError) {
+  if (error instanceof WorkerTurnAbortedError || error instanceof RouterPromptError) {
     return error.message;
   }
   return "目标会话处理失败, 执行结果未确认, 不会自动重投。";
+}
+
+/**
+ * 生成生命周期决策失败的脱敏说明。
+ *
+ * @param error 异常。
+ * @returns 中文说明。
+ */
+function describeLifecycleFailure(error: unknown): string {
+  if (
+    error instanceof SessionLifecycleError ||
+    error instanceof ProjectServiceError ||
+    error instanceof BackgroundWorkerManagerError ||
+    error instanceof UiWorkerManagerError
+  ) {
+    return error.message;
+  }
+  return "会话操作失败, 结果未确认, 不会自动重试或重建。";
 }
 
 /**

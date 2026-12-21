@@ -190,6 +190,105 @@ export function registerHubTools(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "router_list_projects",
+    label: "列出已授权项目",
+    description: "智能路由专用: 列出已登记且位于授权根内的项目 alias 与显示名称, 不返回本地路径。",
+    promptSnippet: "List authorized Hub projects",
+    parameters: Type.Object({}),
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      return toolText(await requestHub({
+        operation: "router_list_projects",
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "router_create_session",
+    label: "创建会话",
+    description: "智能路由专用: 在已授权项目中创建会话并可选发送初始任务。项目不明确时先询问用户, 不要猜测路径或默认项目。",
+    promptSnippet: "Create a Hub session and optionally send its initial task",
+    parameters: Type.Object({
+      project: Type.String({ description: "router_list_projects 返回的已授权项目 alias" }),
+      name: Type.Optional(Type.String({ description: "会话名称, 1-100 个字符" })),
+      mode: Type.Optional(Type.Union([
+        Type.Literal("background"),
+        Type.Literal("ui"),
+      ], { description: "默认 background; 仅用户明确要求前台/可见/UI 时用 ui" })),
+      task: Type.Optional(Type.String({ minLength: 1, description: "新会话实际收到的初始任务正文, 去掉创建会话等转述; 没有任务则省略" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        operation: "router_create_session",
+        project: params.project,
+        ...(params.name ? { name: params.name } : {}),
+        ...(params.mode ? { mode: params.mode } : {}),
+        ...(params.task ? { task: params.task } : {}),
+        turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "router_resume_session",
+    label: "恢复历史会话",
+    description: "智能路由专用: 恢复历史工作会话并切换到默认工作目标, 可附带初始任务正文; 不重复创建会话。",
+    promptSnippet: "Resume a saved Hub session and optionally send a task",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "router_list_sessions 返回的内部 session ID" }),
+      task: Type.Optional(Type.String({ minLength: 1, description: "恢复后实际发送的任务正文; 仅恢复则省略" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        operation: "router_resume_session",
+        sessionId: params.sessionId,
+        ...(params.task ? { task: params.task } : {}),
+        turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "router_stop_session",
+    label: "关闭工作会话",
+    description: "智能路由专用: 关闭指定工作会话的全部前后台实例。会话忙碌时普通关闭会被拒绝; 只有用户明确要求强制关闭时才传 force=true。",
+    promptSnippet: "Close a Hub work session without stopping the router entry",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "router_list_sessions 返回的内部 session ID" }),
+      force: Type.Optional(Type.Boolean({ description: "仅当用户明确要求强制关闭/强制停止时传 true" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        operation: "router_stop_session",
+        sessionId: params.sessionId,
+        ...(params.force === true ? { force: true } : {}),
+        turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "router_abort_session",
+    label: "中断正在执行的任务",
+    description: "智能路由专用: 仅中断指定工作会话正在执行的任务并保留会话活跃; 未指定目标时 smart 模式使用默认工作会话, direct 模式使用当前绑定会话。不能中断路由入口自身。",
+    promptSnippet: "Abort the running task of a Hub work session",
+    parameters: Type.Object({
+      sessionId: Type.Optional(Type.String({ description: "可选目标 session ID; 省略时使用默认工作会话" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        operation: "router_abort_session",
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+
+  pi.registerTool({
     name: "router_set_default",
     label: "切换默认工作会话",
     description: "智能路由专用: 将后续普通消息的默认工作目标切换到指定 session。不要改变微信入口路由。",
@@ -266,7 +365,19 @@ export function registerHubTools(pi: ExtensionAPI): void {
     currentTurnId = undefined;
   });
 
-  const decisionTools = new Set(["router_status", "router_list_sessions", "review_list", "review_get", "router_dispatch", "router_ask_user"]);
+  const decisionTools = new Set([
+    "router_status",
+    "router_list_sessions",
+    "router_list_projects",
+    "review_list",
+    "review_get",
+    "router_dispatch",
+    "router_ask_user",
+    "router_create_session",
+    "router_resume_session",
+    "router_stop_session",
+    "router_abort_session",
+  ]);
 
   // 只裁剪本次请求, 不修改 Pi 会话持久工具集. 兼容嵌套和扁平工具定义.
   pi.on("before_provider_request", (event) => {
@@ -298,7 +409,8 @@ export function registerHubTools(pi: ExtensionAPI): void {
           "2. 无法唯一判断目标会话时必须询问用户, 不能猜测转发。",
           "3. 智能路由入口与默认工作目标是两个不同概念。",
           "4. 路由决策期禁止业务、审核写或切换副作用。",
-          "5. 路由上下文以持久化结构化状态为准, 不叠加旧摘要, 不递归摘要。",
+          "5. 会话创建、恢复、关闭和中断只能通过受控决策工具提交, 由 Hub 校验项目授权、忙碌状态和路由入口保护后执行。",
+          "6. 路由上下文以持久化结构化状态为准, 不叠加旧摘要, 不递归摘要。",
         ].join("\n"),
         firstKeptEntryId: event.preparation.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore,
