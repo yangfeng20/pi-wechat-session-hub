@@ -607,8 +607,10 @@ export class SmartRouterService {
     if (turn.decision || turn.startedAt === undefined || Date.now() - turn.startedAt > ROUTER_TURN_TTL_MS) {
       return false;
     }
+    if (decision.turnId !== turnId) return false;
     if (decision.kind === "dispatch") {
       if (
+        typeof decision.message !== "string" || !decision.message.trim() ||
         typeof decision.sessionId !== "string" ||
         !decision.sessionId.trim() ||
         decision.sessionId === turn.routerSessionId
@@ -712,6 +714,17 @@ export class SmartRouterService {
       return { kind: "meta", reply };
     }
     return { kind: "none", intentHint };
+  }
+
+  /** 近期话题仅供尚未决策的有效路由轮次读取. */
+  canReadTopics(source: string | undefined, turnId: string | undefined, candidate: string): boolean {
+    const turn = source && this.activeTurns.get(source);
+    if (!turn || !turnId || turn.turnId !== turnId || candidate === source || turn.decision ||
+        !turn.startedAt || Date.now() - turn.startedAt > ROUTER_TURN_TTL_MS) return false;
+    const seen = turn.topicSessions ??= new Set<string>();
+    if (seen.size >= 4 || seen.has(candidate)) return false;
+    seen.add(candidate);
+    return true;
   }
 
   /**

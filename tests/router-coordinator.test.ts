@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
+import { readRecentTopics } from "../src/router/session-topics.ts";
 import { RouterCoordinator } from "../src/router/router-coordinator.ts";
 import { RouterPromptError, type RouterPlan, SmartRouterService } from "../src/router/smart-router-service.ts";
 import { RouterTurnStore } from "../src/router/router-turn-store.ts";
@@ -48,6 +49,7 @@ interface Environment {
   store: RouterTurnStore;
   directory: string;
   targetPrompts: Array<{ sessionId: string; message: string; instanceId?: string }>;
+  planned: string[];
   setPlan(plan: RouterPlan): void;
   setDefaultTarget(sessionId: string | undefined): void;
   setModelPending(next: boolean): void;
@@ -92,13 +94,14 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   };
   const targetPrompts: Array<{ sessionId: string; message: string; instanceId?: string }> = [];
   let modelPending = options.modelPending ?? false;
+  const planned: string[] = [];
   const fakeService = {
     get modelService() {
       return {
         hasPending: async () => modelPending,
       };
     },
-    planRouterTurn: async () => plan,
+    planRouterTurn: async (text: string) => { planned.push(text); return plan; },
     promptWithFallback: async (sessionId: string, message: string, instanceId?: string) => {
       targetPrompts.push({ sessionId, message, instanceId });
       if (options.failTarget) {
@@ -142,6 +145,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     store,
     directory,
     targetPrompts,
+    planned,
     setPlan(next: RouterPlan) {
       plan = next;
     },
@@ -162,24 +166,84 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   };
 }
 
+function dispatch(sessionId: string, message: string): RouterPlan {
+  return { kind: "dispatch", intentHint: "business", decision: { kind: "dispatch", sessionId, message, turnId: "turn", createdAt: 1 } };
+}
+
+test("微信代传答复: 仅投递模型决定的正文, 不是从原文剪切", async t => {
+  const env = await createEnvironment(t, {
+    sessions: [session("router", 488, "智能路由"), session("shortlink", 487, "排查短链试听免登报错")],
+    plan: dispatch("shortlink", "ok"),
+  });
+  const input = { routeId: "wx", messageId: "relay", text: "短链免登那个任务。回复ok吧。" };
+  await env.coordinator.coordinate(input);
+  await env.coordinator.coordinate(input);
+  assert.deepEqual(env.planned, [input.text]);
+  assert.deepEqual(env.targetPrompts.map(p => [p.sessionId, p.message]), [["shortlink", "ok"]]);
+  env.setPlan(dispatch("shortlink", "OK\n只读检查, 不要提交"));
+  await env.coordinator.coordinate({ ...input, messageId: "rewrite", text: "跟短链那边说好, 先看看就行, 禁止提交" });
+  assert.equal(env.targetPrompts[1].message, "OK\n只读检查, 不要提交");
+});
+
+test("拒绝空正文、目标冲突, 不回退原文或改投其他会话", async t => {
+  const env = await createEnvironment(t, { plan: dispatch("shortlink", "   ") });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "empty", text: "回复一下" });
+  env.setPlan(dispatch("daily", "ok"));
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "wrong", text: "交给 #12 回复ok" });
+  env.setPlan({ kind: "ask", decision: { kind: "ask", question: "需要发什么?", candidates: ["#12"], turnId: "turn", createdAt: 1 } });
+  assert.equal(await env.coordinator.coordinate({ routeId: "wx", messageId: "ask", text: "#12 回复一下" }), "需要发什么?");
+  assert.equal(env.targetPrompts.length, 0);
+});
+
+test("近期话题仅返回有界用户片段", async t => {
+  const { directory } = await createEnvironment(t);
+  const path = join(directory, "sample.jsonl");
+  const line = (role: string, text: string) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
+  await writeFile(path, [line("user", "历史内容"), line("toolResult", "x".repeat(70000)), line("user", "检查路由模块\n附加详情"),
+    line("assistant", "助手回复"), line("user", "token: 1234"), line("user", "[HUB_ROUTING_TURN:x]"), line("user", "检查 https://example.com"), "{"
+  ].join("\n"));
+  assert.deepEqual(await readRecentTopics(path), ["检查 [已隐藏]", "检查路由模块"]);
+});
+
+test("GitHub 工单编号不是会话索引", async t => {
+  const env = await createEnvironment(t, { plan: dispatch("shortlink", "看看 GitHub issue #7") });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "issue", text: "刚才那个，看看 GitHub issue #7" });
+  assert.equal(env.targetPrompts[0].sessionId, "shortlink");
+  assert.equal(env.targetPrompts[0].message, "看看 GitHub issue #7");
+});
+
+test("语义目标优先于业务正文中的其他会话, 澄清后只投递原任务", async t => {
+  const env = await createEnvironment(t, { plan: dispatch("shortlink", "看看日报里短链的情况") });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "1", text: "刚才那个，看看日报里短链的情况" });
+  assert.equal(env.targetPrompts[0].sessionId, "shortlink");
+  assert.equal(env.targetPrompts[0].message, "看看日报里短链的情况");
+  env.setPlan({ kind: "ask", decision: { kind: "ask", question: "哪一个?", candidates: ["#12", "#7"], message: "继续排查", turnId: "turn", createdAt: 1 } });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "2", text: "那个会话，继续排查" });
+  await env.createCoordinator().coordinate({ routeId: "wx", messageId: "3", text: "2" });
+  assert.equal(env.targetPrompts[1].sessionId, "daily");
+  assert.equal(env.targetPrompts[1].message, "继续排查");
+});
+
 test("微信点名工作会话优先于路由入口和默认目标, 重放不再投递", async (t) => {
   const env = await createEnvironment(t, {
     sessions: [session("router", 488, "智能路由"), session("shortlink", 492, "微信智能路由+日报"), session("daily", 485, "默认")],
     defaultTarget: "daily",
-    plan: { kind: "meta", reply: "错误的入口回答" },
+    plan: dispatch("shortlink", "推送到github吧。"),
   });
   const input = { routeId: "wx", messageId: "push", text: "微信智能路由会话，推送到github吧。" };
   await env.coordinator.coordinate(input);
   await env.coordinator.coordinate(input);
   assert.equal(env.targetPrompts.length, 1);
   assert.equal(env.targetPrompts[0].sessionId, "shortlink");
-  assert.equal(env.targetPrompts[0].message, input.text);
+  assert.deepEqual(env.planned, [input.text]);
+  assert.equal(env.targetPrompts[0].message, "推送到github吧。");
 });
 
 test("点名业务会话存在多个同前缀候选或无匹配时不能误投", async (t) => {
   const env = await createEnvironment(t, {
     sessions: [session("router", 488, "智能路由"), session("shortlink", 492, "微信智能路由+日报"), session("daily", 485, "微信智能路由+测试")],
     defaultTarget: "daily",
+    plan: { kind: "ask", decision: { kind: "ask", message: "推送到 GitHub", question: "请选择", candidates: ["#492", "#485"], turnId: "turn", createdAt: 1 } },
   });
   const reply = await env.coordinator.coordinate({ routeId: "wx", messageId: "amb", text: "微信智能路由会话, 推送到 GitHub" });
   assert.match(reply, /#492/);
@@ -188,10 +252,10 @@ test("点名业务会话存在多个同前缀候选或无匹配时不能误投",
   assert.equal(env.targetPrompts.length, 0);
 });
 
-test("R1 目标 404 且决策目标无效时按原文明确 # 只投递一次, 失败不回退澄清", async (t) => {
+test("R1 目标 404 时按有效决策 只投递一次, 失败不回退澄清", async (t) => {
   const env = await createEnvironment(t, {
     failTarget: true,
-    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "missing-404", createdAt: 1 }, intentHint: "business" },
+    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", message: "继续排查 #12 短链排查 这个问题", createdAt: 1 }, intentHint: "business" },
   });
   const original = "继续排查 #12 短链排查 这个问题";
   const reply = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "msg-1", text: original });
@@ -209,7 +273,7 @@ test("R1 目标 404 且决策目标无效时按原文明确 # 只投递一次, �
 
 test("R1 同一消息重放及重启均不重投", async (t) => {
   const env = await createEnvironment(t, {
-    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", createdAt: 1 }, intentHint: "business" },
+    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", message: "继续排查短链", createdAt: 1 }, intentHint: "business" },
   });
   const input = { routeId: "wx-1", messageId: "msg-1", text: "处理一下 #12 短链排查" };
   const first = await env.coordinator.coordinate(input);
@@ -228,7 +292,7 @@ test("R1 同一消息重放及重启均不重投", async (t) => {
 
 test("R1 路由模型在决策后出错时不二次处理, 仍只投递一次", async (t) => {
   const env = await createEnvironment(t, {
-    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", createdAt: 1 }, intentHint: "business" },
+    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", message: "继续排查短链", createdAt: 1 }, intentHint: "business" },
   });
   const reply = await env.coordinator.coordinate({
     routeId: "wx-1",
@@ -246,14 +310,11 @@ test("R2 Hub 元问题直接回答, 不触发业务投递", async (t) => {
   assert.equal(env.targetPrompts.length, 0);
 });
 
-test("R2 业务无决策时按默认目标投递, 不采信模型自己的答案", async (t) => {
+test("R2 业务没有决策时澄清, 不盲投默认目标", async t => {
   const env = await createEnvironment(t, { defaultTarget: "shortlink" });
-  const original = "继续排查短链问题";
-  const reply = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "msg-3", text: original });
-  assert.equal(env.targetPrompts.length, 1);
-  assert.equal(env.targetPrompts[0].sessionId, "shortlink");
-  assert.equal(env.targetPrompts[0].message, original);
-  assert.match(reply, /#12 短链排查/u);
+  const reply = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "msg-3", text: "继续排查短链问题" });
+  assert.equal(env.targetPrompts.length, 0);
+  assert.match(reply, /目标会话不明确/);
 });
 
 test("R2 名称歧义时澄清并绑定候选与原问题, 选择后投原问题", async (t) => {
@@ -265,6 +326,7 @@ test("R2 名称歧义时澄清并绑定候选与原问题, 选择后投原问题
     ],
   });
   const original = "短链排查和短链分析这两个会话帮我处理一下";
+  env.setPlan({ kind: "ask", decision: { kind: "ask", message: original, question: "目标会话不明确", candidates: ["#12", "#13"], turnId: "turn", createdAt: 1 } });
   const question = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "ask-1", text: original });
   assert.match(question, /目标会话不明确/u);
   assert.equal(env.targetPrompts.length, 0);
@@ -291,6 +353,7 @@ test("R1 澄清回复重放及重启不重投, 不把回复字面量投给默认
     ],
   });
   const original = "短链排查和短链分析这两个会话帮我处理一下";
+  env.setPlan({ kind: "ask", decision: { kind: "ask", question: "请选择", candidates: ["#12", "#13"], message: original, turnId: "turn", createdAt: 1 } });
   await env.coordinator.coordinate({ routeId: "wx-1", messageId: "ask-1", text: original });
 
   const first = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "ask-2", text: "1" });
@@ -322,9 +385,9 @@ test("R2 显式默认目标管理使用确定性逻辑, 同名普通会话不影
   assert.match(current, /#20 智能路由/u);
 });
 
-test("R2 同名普通会话不会被当成自投, 明确 # 优先于决策目标", async (t) => {
+test("R2 同名普通会话不会被当成自投, 使用模型确认的明确索引", async (t) => {
   const env = await createEnvironment(t, {
-    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "router", createdAt: 1 }, intentHint: "business" },
+    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "same-name", message: "处理", createdAt: 1 }, intentHint: "business" },
   });
   const reply = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "self-1", text: "交给 #20 智能路由处理" });
   assert.equal(env.targetPrompts.length, 1);
@@ -334,7 +397,7 @@ test("R2 同名普通会话不会被当成自投, 明确 # 优先于决策目标
 
 test("R1 并发两轮到同一目标串行投递, 不串话", async (t) => {
   const env = await createEnvironment(t, {
-    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", createdAt: 1 }, intentHint: "business" },
+    plan: { kind: "dispatch", decision: { kind: "dispatch", turnId: "turn-1", sessionId: "shortlink", message: "继续排查短链", createdAt: 1 }, intentHint: "business" },
   });
   await Promise.all([
     env.coordinator.coordinate({ routeId: "wx-1", messageId: "c-1", text: "交给 #12 短链排查" }),
@@ -357,6 +420,7 @@ test("B 模型 ask 候选经 registry 绑定, 数字与 # 索引回复投原文"
       kind: "ask",
       turnId: "turn-1",
       question: "请确认目标会话",
+      message: "帮我排查短链问题",
       candidates: ["#12 短链排查", "#13 短链分析"],
       createdAt: 1,
     },
@@ -394,6 +458,7 @@ test("B #1 不误配 #12, 带新任务正文的 #12 作为新任务投递", asyn
       kind: "ask",
       turnId: "turn-1",
       question: "请确认目标会话",
+      message: "帮我排查短链问题",
       candidates: ["#12 短链排查", "#13 短链分析"],
       createdAt: 1,
     },
@@ -403,6 +468,7 @@ test("B #1 不误配 #12, 带新任务正文的 #12 作为新任务投递", asyn
   assert.equal(env.targetPrompts.length, 0, "#1 不应匹配候选 #12");
   assert.match(wrong, /请确认目标会话/u);
 
+  env.setPlan(dispatch("shortlink", "再查一下支付链路"));
   const newTask = await env.coordinator.coordinate({
     routeId: "wx-1",
     messageId: "ask-3",
@@ -410,12 +476,13 @@ test("B #1 不误配 #12, 带新任务正文的 #12 作为新任务投递", asyn
   });
   assert.match(newTask, /#12 短链排查/u);
   assert.equal(env.targetPrompts.length, 1);
-  assert.equal(env.targetPrompts[0].message, "#12 再查一下支付链路");
+  assert.equal(env.targetPrompts[0].message, "再查一下支付链路");
 });
 
 test("B 含默认的业务问题不被默认管理命令拦截", async (t) => {
   const env = await createEnvironment(t, { defaultTarget: "daily" });
   const original = "默认目标的配置是什么意思, 帮我解释一下";
+  env.setPlan(dispatch("daily", original));
   const reply = await env.coordinator.coordinate({ routeId: "wx-1", messageId: "biz-default", text: original });
   assert.equal(env.targetPrompts.length, 1);
   assert.equal(env.targetPrompts[0].message, original);
@@ -436,6 +503,7 @@ test("B 澄清与换模待选互斥, 数字选择不串用路由澄清", async (
       kind: "ask",
       turnId: "turn-1",
       question: "请确认目标会话",
+      message: "帮我排查短链问题",
       candidates: ["#12 短链排查", "#13 短链分析"],
       createdAt: 1,
     },
@@ -453,6 +521,7 @@ test("B 澄清与换模待选互斥, 数字选择不串用路由澄清", async (
 test("B 真实 owner 忙时有界等待空闲后只投递一次并透传 owner 实例", async (t) => {
   const env = await createEnvironment(t, {
     busyOnce: true,
+    plan: dispatch("shortlink", "继续排查短链问题"),
     defaultTarget: "shortlink",
   });
   const reply = await env.coordinator.coordinate({

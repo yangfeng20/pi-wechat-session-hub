@@ -3,8 +3,8 @@ import type { ConfigurationStore } from "../config/store.ts";
 import type { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { RegistrySnapshot, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
-import { classifyRouterIntent, type RouterEnvelopeContext } from "./intent-router.ts";
-import { classifyModelMessage, parseModelSelectionReply } from "./model-intent.ts";
+import type { RouterEnvelopeContext } from "./intent-router.ts";
+import { parseModelSelectionReply } from "./model-intent.ts";
 import {
   isClarificationExpired,
   RouterTurnStore,
@@ -24,15 +24,10 @@ export interface RouterCoordinateInput {
   text: string;
 }
 
-/** 目标解析结果。 */
-type TargetResolution =
-  | { kind: "target"; session: SessionIndexRecord; label: string; reason: "explicit" | "content" | "decision" | "default" }
-  | { kind: "ask"; question: string; candidates: Array<{ label: string; sessionId: string }> };
-
 /**
  * 智能路由投递协调器。
  *
- * 路由模型只提交结构化决策, 本类负责原文投递一次、持久化 attempted 防重放、
+ * 路由模型只提交结构化决策, 本类负责最终消息投递一次、持久化 attempted 防重放、
  * 结构化澄清和目标解析。所有副作用都在路由轮次结束后发生。
  */
 export class RouterCoordinator {
@@ -135,30 +130,6 @@ export class RouterCoordinator {
     });
     if (!attempt.created) return this.replayReply(attempt.record);
 
-    // 仅处理明确称呼工作会话的业务指令, 模型管理和显式索引保留原路径.
-    const addressed = input.text.trim().match(/^(?:请交给|交给|让|请)?([^,，:：。！？!?\n]{2,48}?)会话\s*[,，:：]\s*(\S[\s\S]*)$/u);
-    if (addressed && !/#\d/.test(input.text) && classifyRouterIntent(input.text) === "business" &&
-        classifyModelMessage(input.text).kind === "none" && !/^(当前|默认|当前工作|默认工作|工作)$/u.test(addressed[1].trim())) {
-      const snapshot = await this.options.registry.readSnapshot();
-      const normalize = (value: string) => value.replace(/\s+/gu, "").toLowerCase();
-      const name = normalize(addressed[1]);
-      const active = new Set(Object.values(snapshot.instances)
-        .filter(owner => owner.state !== "stale" && owner.state !== "stopping").map(owner => owner.sessionId));
-      const candidates = Object.values(snapshot.sessions).filter(entry =>
-        entry.sessionId !== snapshot.router.routerSessionId && active.has(entry.sessionId) && entry.name);
-      const exact = candidates.filter(entry => normalize(entry.name!) === name);
-      const matches = exact.length ? exact : candidates.filter(entry => {
-        const title = normalize(entry.name!);
-        return title.startsWith(name) && /^[+＋/·、|:：_-]/u.test(title.slice(name.length));
-      });
-      if (matches.length !== 1 || /^(智能)?路由$/u.test(name)) {
-        const choices = (matches.length ? matches : candidates).slice(0, 8);
-        return this.saveClarification(key, input.text, "请确认要处理这条消息的工作会话:",
-          choices.map(formatSession), choices.map(entry => entry.sessionId));
-      }
-      return this.deliverExplicit(input, key, turnId, matches[0]);
-    }
-
     const context = await this.buildContext();
     let plan: RouterPlan;
     try {
@@ -173,12 +144,12 @@ export class RouterCoordinator {
     return plan.notice ? plan.notice + "\n" + result : result;
   }
 
-  /** 确定性目标和显式索引共用同一条投递路径. */
-  private async deliverExplicit(input: RouterCoordinateInput, key: string, turnId: string, target: SessionIndexRecord): Promise<string> {
+  /** 按路由决策原样发送最终正文, 不拼接原始请求或再次解析命令. */
+  private async deliverExplicit(input: RouterCoordinateInput, key: string, turnId: string, target: SessionIndexRecord, message: string): Promise<string> {
     const label = formatSession(target);
     await this.setAttemptTarget(key, target.sessionId, label, turnId);
     try {
-      const reply = await this.deliverOnce(target, input.text, label);
+      const reply = await this.deliverOnce(target, message, label);
       await this.finish(key, "delivered", label, undefined, input.text, "delivered");
       return reply;
     } catch (error) {
@@ -198,46 +169,33 @@ export class RouterCoordinator {
     const snapshot = await this.options.registry.readSnapshot();
     const routerSessionId = snapshot.router.routerSessionId;
 
-    // 原文明确 # 目标优先于模型澄清, 直接投原文; 普通连续对话仍由默认目标兜底。
-    const explicit = this.resolveExplicitTarget(input.text, snapshot, routerSessionId);
-    if (explicit) {
-      return this.deliverExplicit(input, key, turnId, explicit);
+    // 不再通过正文包含会话名或默认目标推翻 AI 判断. 明确索引是用户给出的目标约束.
+    const decision = plan.kind === "none" ? undefined : plan.decision;
+    // 工单、PR 等正文编号不是会话地址. 仅保留用户明确指定的会话约束.
+    const address = input.text.match(/(?:^\s*|(?:交给|转给|发给|派给|会话|排查|处理|让)\s*)(#\d{1,5})\b/u);
+    const explicit = address && !/#\d+\s*(?:和|或|、|与|及)\s*#\d+/u.test(input.text)
+      ? this.resolveExplicitTarget(address[1], snapshot, routerSessionId) : undefined;
+    const chosen = decision?.kind === "dispatch" && Object.hasOwn(snapshot.sessions, decision.sessionId)
+      ? snapshot.sessions[decision.sessionId] : undefined;
+    if (decision?.kind === "dispatch" && decision.message?.trim() && chosen && chosen.sessionId !== routerSessionId &&
+        (!address || explicit?.sessionId === chosen.sessionId)) {
+      return this.deliverExplicit(input, key, turnId, chosen, decision.message);
     }
 
-    if (plan.kind === "ask") {
-      const resolved = this.resolveCandidateSessionIds(plan.decision.candidates, snapshot);
-      return this.saveClarification(
-        key,
-        input.text,
-        plan.decision.question,
-        resolved.map((entry) => entry.label),
-        resolved.map((entry) => entry.sessionId),
-      );
+    const ask = decision?.kind === "ask" ? decision : undefined;
+    if (!ask?.message?.trim()) {
+      const question = ask?.question ?? "目标会话不明确或缺少有效正文, 请补充目标和要发送的内容。";
+      await this.finish(key, "failed", undefined, "未形成可投递的决策", input.text, "failed");
+      return question;
     }
-
-    const resolution = await this.resolveTarget(input.text, plan, snapshot.sessions, routerSessionId);
-    if (resolution.kind === "ask") {
-      return this.saveClarification(
-        key,
-        input.text,
-        resolution.question,
-        resolution.candidates.map((entry) => entry.label),
-        resolution.candidates.map((entry) => entry.sessionId),
-      );
-    }
-
-    const target = resolution.session;
-    const label = formatSession(target);
-    await this.setAttemptTarget(key, target.sessionId, label, turnId);
-    try {
-      const reply = await this.deliverOnce(target, input.text, label);
-      await this.finish(key, "delivered", label, undefined, input.text, "delivered");
-      return reply;
-    } catch (error) {
-      const reason = `${label} 投递失败: ${describeFailure(error)}`;
-      await this.finish(key, "failed", label, reason, input.text, "failed");
-      return reason;
-    }
+    const resolved = this.resolveCandidateSessionIds(ask?.candidates ?? [], snapshot);
+    const candidates = resolved.length ? resolved : Object.values(snapshot.instances)
+      .filter(owner => owner.state !== "stale" && owner.state !== "stopping")
+      .map(owner => snapshot.sessions[owner.sessionId])
+      .filter(session => session && session.sessionId !== routerSessionId)
+      .slice(0, 8).map(session => ({ sessionId: session.sessionId, label: formatSession(session) }));
+    return this.saveClarification(key, input.text, ask?.question ?? "目标会话不明确, 请选择工作会话:",
+      candidates.map(entry => entry.label), candidates.map(entry => entry.sessionId), ask.message);
   }
 
   /**
@@ -388,86 +346,6 @@ export class RouterCoordinator {
   }
 
   /**
-   * 解析目标: 明确 # 优先, 其次内容唯一匹配, 再普通连续对话默认目标; 模糊则澄清。
-   *
-   * @param text 队列原文。
-   * @param plan 路由计划。
-   * @param sessions 会话索引。
-   * @param routerSessionId 路由入口会话 ID。
-   * @returns 目标或澄清。
-   */
-  private async resolveTarget(
-    text: string,
-    plan: RouterPlan,
-    sessions: Record<string, SessionIndexRecord>,
-    routerSessionId: string | undefined,
-  ): Promise<TargetResolution> {
-    const candidates = Object.values(sessions).filter((session) => session.sessionId !== routerSessionId);
-    const activeIds = new Set(
-      Object.values((await this.options.registry.readSnapshot()).instances)
-        .filter((instance) => instance.state !== "stale" && instance.state !== "stopping")
-        .map((instance) => instance.sessionId),
-    );
-    const askCandidates = candidates
-      .filter((session) => activeIds.has(session.sessionId))
-      .slice(0, 8)
-      .map((session) => ({ label: formatSession(session), sessionId: session.sessionId }));
-
-    const indexMatch = text.match(/(?:^|\s)#(\d{1,5})\b/);
-    if (indexMatch) {
-      const found = candidates.find((session) => session.publicIndex === Number(indexMatch[1]));
-      if (found) {
-        return { kind: "target", session: found, label: formatSession(found), reason: "explicit" };
-      }
-      return {
-        kind: "ask",
-        question: `未找到 #${indexMatch[1]} 对应的会话, 请确认目标。`,
-        candidates: askCandidates,
-      };
-    }
-
-    const compact = compactText(text);
-    const matched = compact.length < 2 ? [] : candidates.filter((session) => {
-      const name = compactText(session.name ?? "");
-      return name.length >= 2 && (compact.includes(name) || name.includes(compact));
-    });
-    if (matched.length === 1) {
-      return { kind: "target", session: matched[0], label: formatSession(matched[0]), reason: "content" };
-    }
-    if (matched.length > 1) {
-      return {
-        kind: "ask",
-        question: `目标会话不明确, 请从候选中选择: ${matched.map(formatSession).join("、")}。`,
-        candidates: matched.slice(0, 8).map((session) => ({ label: formatSession(session), sessionId: session.sessionId })),
-      };
-    }
-
-    if (plan.kind === "dispatch") {
-      const session = candidates.find((entry) => entry.sessionId === plan.decision.sessionId);
-      if (session) {
-        return { kind: "target", session, label: formatSession(session), reason: "decision" };
-      }
-      return {
-        kind: "ask",
-        question: "模型提交的目标会话不存在或不可用, 请明确选择目标会话。",
-        candidates: askCandidates,
-      };
-    }
-
-    const snapshot = await this.options.registry.readSnapshot();
-    const defaultId = snapshot.router.defaultTargetSessionId;
-    const defaultSession = defaultId ? candidates.find((entry) => entry.sessionId === defaultId) : undefined;
-    if (defaultSession) {
-      return { kind: "target", session: defaultSession, label: formatSession(defaultSession), reason: "default" };
-    }
-    return {
-      kind: "ask",
-      question: "请明确要交给哪个会话处理这条消息。",
-      candidates: askCandidates,
-    };
-  }
-
-  /**
    * 用串行锁确保同一目标会话上一次投递完成后才发下一条, 不循环 prompt。
    *
    * @param session 目标会话。
@@ -541,6 +419,7 @@ export class RouterCoordinator {
     question: string,
     candidates: string[],
     candidateSessionIds: string[],
+    message: string,
   ): Promise<string> {
     const now = new Date().toISOString();
     await this.options.store.update((snapshot) => {
@@ -562,6 +441,7 @@ export class RouterCoordinator {
         candidates,
         candidateSessionIds,
         originalMessage,
+        message,
         createdAt: now,
       };
       snapshot.context.clarification = { question, candidates, createdAt: now };
@@ -635,7 +515,7 @@ export class RouterCoordinator {
   }
 
   /**
-   * 用户选择候选后, 用队列原文向所选会话投递一次并清除澄清。
+   * 用户选择候选后, 只投递已确认的 AI 正文并清除澄清。
    *
    * @param record 澄清记录。
    * @param sessionId 用户选择的会话 ID。
@@ -645,7 +525,7 @@ export class RouterCoordinator {
   private async deliverClarified(record: RouterAttemptRecord, sessionId: string, replyKey: string): Promise<string> {
     const snapshot = await this.options.registry.readSnapshot();
     const session = snapshot.sessions[sessionId];
-    const originalMessage = record.clarification?.originalMessage ?? "";
+    const message = record.clarification?.message;
     const label = session ? formatSession(session) : "所选会话";
     const settle = async (status: "attempted" | "failed" | "delivered", reason?: string) => {
       const now = new Date().toISOString();
@@ -666,15 +546,15 @@ export class RouterCoordinator {
         }
       });
     };
-    if (!session || sessionId === snapshot.router.routerSessionId || !originalMessage) {
-      const reason = "所选会话不存在或不可用, 未派发。";
+    if (!session || sessionId === snapshot.router.routerSessionId || typeof message !== "string" || !message.trim()) {
+      const reason = "所选会话不可用或缺少待发正文, 请重新说明目标和内容, 未派发。";
       await settle("failed", reason);
       return reason;
     }
     await settle("attempted");
     let result: string;
     try {
-      result = await this.deliverOnce(session, originalMessage, label);
+      result = await this.deliverOnce(session, message, label);
     } catch (error) {
       const reason = describeFailure(error);
       await settle("failed", reason);

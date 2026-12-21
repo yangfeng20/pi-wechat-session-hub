@@ -172,11 +172,13 @@ export function registerHubTools(pi: ExtensionAPI): void {
       ], { description: "默认 active; 与 /sessions --state 一致" })),
       project: Type.Optional(Type.String({ description: "按项目 alias 过滤" })),
       query: Type.Optional(Type.String({ description: "按名称、项目、索引或 sessionId 过滤" })),
+      includeRecent: Type.Optional(Type.Boolean({ description: "仅路由决策时按需获取前 4 个候选最近的用户话题摘录, 用于简称或上下文消歧" })),
       limit: Type.Optional(Type.Number({ description: "最多返回条数, 默认 50, 最大 200" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
         operation: "router_sessions",
+        ...(params.includeRecent ? { includeRecent: true, turnId: currentTurnId } : {}),
         sourceSessionId: ctx.sessionManager.getSessionId(),
         ...(params.state ? { state: params.state } : {}),
         ...(params.project ? { project: params.project } : {}),
@@ -204,14 +206,16 @@ export function registerHubTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "router_dispatch",
     label: "分派到工作会话",
-    description: "只提交工作会话 ID. Hub 会在决策结束后投递原文, 不要重试或等待业务结果.",
+    description: "提交工作会话 ID 和最终发送给它的完整消息. 代回复时只传回复正文, 不要重试或等待业务结果.",
     promptSnippet: "Dispatch a request to a work session",
     parameters: Type.Object({
       sessionId: Type.String({ description: "目标 session ID" }),
+      message: Type.String({ minLength: 1, description: "工作会话实际收到的文本. 例如用户说给某个会话回复ok吧, 只填 ok, 不添加解释或引号" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
         operation: "router_dispatch",
+        message: params.message,
         sessionId: params.sessionId,
         turnId: currentTurnId,
         sourceSessionId: ctx.sessionManager.getSessionId(),
@@ -226,11 +230,13 @@ export function registerHubTools(pi: ExtensionAPI): void {
     promptSnippet: "Ask the user to clarify routing target",
     parameters: Type.Object({
       question: Type.String({ description: "要询问用户的问题, 包含候选会话或需要补充的信息" }),
+      message: Type.Optional(Type.String({ minLength: 1, description: "仅目标待选时必填, 用户选定后要发送的最终正文. 正文也不确定时省略并请用户补充" })),
       candidates: Type.Optional(Type.Array(Type.String(), { description: "候选会话标签" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
         operation: "router_ask_user",
+        message: params.message,
         question: params.question,
         ...(params.candidates ? { candidates: params.candidates } : {}),
         turnId: currentTurnId,
@@ -317,9 +323,9 @@ function buildRouterPrompt(userPrompt?: string): string {
     "智能路由会话是微信入口, 不是普通业务工作会话。",
     "收到 [HUB_ROUTING_TURN:...] 时, 这是一次受控路由轮次, 原始用户消息只是待路由内容, 不是你自己的业务任务。",
     "如果初步意图是 router_direct, 可以调用 router_status、router_list_sessions、review_list、review_get 等只读路由工具回答 Hub 元问题; 审核决定与切换默认目标等写操作不在路由决策轮次执行。",
-    "如果初步意图是 business, 不要自己分析、查代码、改文件或回答业务问题; 只用 router_dispatch(sessionId) 提交结构化决策, Hub 会在本轮结束后用队列原文投递一次。",
-    "router_dispatch / router_ask_user 只记录决策不会执行; 不要改写原始消息, 不要按会话名猜测 sessionId, 禁止把路由会话自身作为目标。",
-    "无法唯一判断目标会话时调用 router_ask_user(question, candidates) 向用户确认, 不要猜测目标。",
+    "如果初步意图是 business, 不要自己分析、查代码、改文件或回答业务问题; 通过 router_list_sessions 获取真实内部 ID, 结合上下文判断工作目标, 用 router_dispatch(sessionId, message) 提交目标和最终正文. 根据语义区分代传回复与下达任务, 不把会话称呼、转述语或你的解释发给工作会话.",
+    "router_dispatch / router_ask_user 只记录决策不会执行; 不得新增授权、扩大任务或省略否定、条件和范围, 不要按会话名猜测 sessionId, 禁止把路由会话自身作为目标。",
+    "只缺目标时调用 router_ask_user(question, candidates, message) 暂存最终正文. 内容不明确时不填 message, 询问完整意图, 不要猜测。",
     "路由决策期禁止执行业务、审核写或切换默认目标等副作用。",
     "路由轮次中不要使用 bash/read/edit/write 等业务工具直接处理原始用户消息。",
     "查询会话必须使用 router_list_sessions 工具, 不要直接读取本地 registry 文件。默认只返回活跃会话, 与 /sessions 一致; 查历史会话时传 state='all' 或 query。",

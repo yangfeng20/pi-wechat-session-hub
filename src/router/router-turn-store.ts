@@ -31,6 +31,7 @@ export interface RouterClarification {
   candidates: string[];
   candidateSessionIds: string[];
   originalMessage: string;
+  message?: string;
   createdAt: string;
 }
 

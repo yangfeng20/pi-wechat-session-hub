@@ -124,6 +124,7 @@ test("结构化决策拒绝缺失、跨轮、重复与自投", async () => {
   const { service } = createDecisionService(async () => "unused");
   const valid = {
     kind: "dispatch" as const,
+    message: "ok",
     turnId: "turn-1",
     sessionId: "target-1",
     createdAt: 1,
@@ -133,11 +134,16 @@ test("结构化决策拒绝缺失、跨轮、重复与自投", async () => {
 
   const { service: svc } = createDecisionService(async (message, current) => {
     const turnId = (message.match(/\[HUB_ROUTING_TURN:([^\]]+)\]/) ?? [])[1];
+    assert.equal(current.canReadTopics("router-1", "wrong-turn", "other"), false);
+    assert.equal(current.canReadTopics("router-1", turnId, "router-1"), false);
+    for (const id of ["a", "b", "c", "d"]) assert.equal(current.canReadTopics("router-1", turnId, id), true);
+    assert.equal(current.canReadTopics("router-1", turnId, "e"), false);
     assert.equal(current.recordDecision("router-1", "wrong-turn", valid), false);
     assert.equal(current.recordDecision("router-1", turnId, {
       ...valid,
       sessionId: "router-1",
     }), false);
+    assert.equal(current.recordDecision("router-1", turnId, { ...valid, message: " " }), false);
     assert.equal(current.recordDecision("router-1", turnId, valid), true);
     assert.equal(current.recordDecision("router-1", turnId, valid), false);
     return "决策已提交";
@@ -154,6 +160,7 @@ test("路由模型在决策后报错时仍返回已记录决策, 不触发二次
     const turnId = (message.match(/\[HUB_ROUTING_TURN:([^\]]+)\]/) ?? [])[1] ?? "";
     current.recordDecision("router-1", turnId, {
       kind: "dispatch",
+      message: "继续排查短链问题",
       turnId,
       sessionId: "target-1",
       createdAt: 1,

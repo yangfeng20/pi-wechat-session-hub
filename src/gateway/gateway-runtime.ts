@@ -25,6 +25,7 @@ import { UiWorkerManager } from "../runtime/ui-worker-manager.ts";
 import { resolveCurrentPiCli, type PiCliInvocation } from "../runtime/pi-cli.ts";
 import { UiWorkerIpcServer } from "./ui-worker-ipc.ts";
 import { WindowsTerminalLauncher } from "./windows-terminal-launcher.ts";
+import { readRecentTopics } from "../router/session-topics.ts";
 import { SmartRouterService } from "../router/smart-router-service.ts";
 import { RouterTurnStore } from "../router/router-turn-store.ts";
 import { RouterCoordinator } from "../router/router-coordinator.ts";
@@ -389,6 +390,15 @@ export class GatewayRuntime extends EventEmitter {
         active: activeSessionIds.has(session.sessionId),
         lastActivityAt: session.lastActivityAt,
       }));
+      if (payload.includeRecent === true && sourceSessionId === snapshot.router.routerSessionId) {
+        const turnId = readOptionalString(payload, "turnId");
+        const selected = visible.filter(entry => entry.sessionId !== sourceSessionId).slice(0, 4)
+          .filter(entry => this.smartRouter.canReadTopics(sourceSessionId, turnId, entry.sessionId));
+        await Promise.all(selected.map(async entry => {
+          const file = snapshot.sessions[entry.sessionId]?.sessionFile;
+          if (file) Object.assign(entry, { recentTopics: await readRecentTopics(file) });
+        }));
+      }
       return {
         total: sessions.length,
         activeCount,
@@ -412,6 +422,7 @@ export class GatewayRuntime extends EventEmitter {
       const sessionId = readRequiredString(payload, "sessionId");
       const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
         kind: "dispatch",
+        message: readRequiredString(payload, "message"),
         turnId: turnId ?? "",
         sessionId,
         createdAt: Date.now(),
@@ -419,7 +430,7 @@ export class GatewayRuntime extends EventEmitter {
       if (!accepted) {
         throw new Error("路由决策未被接受: 轮次缺失、过期、跨轮、重复, 或目标为路由会话自身。");
       }
-      return { accepted: true, message: "决策已记录, Hub 将在路由结束后用队列原文投递一次。" };
+      return { accepted: true, message: "决策已记录, Hub 将在路由结束后校验并投递一次。" };
     }
     if (operation === "router_ask_user") {
       const turnId = readOptionalString(payload, "turnId");
@@ -429,6 +440,7 @@ export class GatewayRuntime extends EventEmitter {
         : [];
       const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
         kind: "ask",
+        message: readOptionalString(payload, "message"),
         turnId: turnId ?? "",
         question,
         candidates,
