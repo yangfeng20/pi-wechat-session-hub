@@ -31,6 +31,7 @@ Pi WeChat Session Hub 是一个 Pi 扩展, 用微信管理本机多个 Pi 会话
 
 - 微信远程下发任务, 由本机 Pi 执行, 结果回到微信
 - 会话常驻: Pi TUI 全部关闭后仍可在微信继续对话
+- 定时唤醒与空闲回收: 仅对已授权项目中可核实的原生 pi-subagents `sessionOnly` schedule 提前恢复原会话; 空闲后台 worker 按阈值安全释放, 满载时只回收可安全释放者
 - 前后台与多 runtime 接入: Pi 自己管理会话分支; Hub 只选择微信消息的目标 Pi runtime
 - 可选智能路由模式: 微信入口固定进入路由会话, 路由会话通过受控工具分派到工作会话
 - 通用人工审核: 任意 Pi session 可提交内容给微信审核, 支持通过、修改、取消和后续续接
@@ -157,6 +158,19 @@ Hub daemon / Gateway <── iLink ── 微信
 - Pi 自己管理同一 session 的多个运行时和分支; Hub 不阻止 Pi 本机切换或分支. session cwd 位于 `allowedProjectRoots` 内时会自动登记并纳入 Hub; 授权根外的会话仍可在本机使用, 但不接入微信管理.
 - 当前 Pi TUI 已成功接入 Hub 时, footer 的扩展状态行会在 MCP 状态后显示 `🟢 微信: 已接入`; Gateway 重启或连接恢复期间显示 `🟡 微信: 连接中`, 确认未接入时显示 `⚪ 未接入`.
 - Gateway 进程在线不代表当前 TUI 已接入. `/wx status` 会单独展示当前终端的接入状态、实例 ID、上次接入时间、重连失败次数和断开原因. Pi 本机切换会话后, bridge 会自动重新登记并恢复接入, 不需要重启 TUI.
+
+### 后台生命周期与原生定时任务
+
+Hub 的 Gateway 在持有 lease 期间以 10 秒有界轮询检查后台生命周期 (每轮默认最多唤醒 4 个、释放 4 个):
+
+- 定时预唤醒只扫描已授权项目默认路径 `.pi/subagents/schedules/<id>/` 下的原生 schedule, 并逐项核对 `schedule.json`/`history.json` 与 session header: 必须是 `sessionOnly: true`, `cwd` 真实路径等于已授权项目, `ownerSessionFile` 是真实非软链接普通文件, 且在 registry 中唯一对应一个同项目、同 cwd、header id 一致的已登记会话. 软链接、损坏文件、cwd/owner 不一致、项目共享 schedule、暂停、已完成、已过期或有 `activeRunId` 的周期都会被跳过, 不会通过 schedule 路径启动未授权项目或任意文件.
+- 对临近触发 (默认提前 2 分钟, `runtime.scheduleWakeLeadMs`) 且未来有效的 `sessionOnly` 周期, Hub 只做一件事: 如果该会话没有在线 owner, 通过现有后台恢复流程恢复原会话; 已在线则复用当前 owner. Hub 不调用 `schedule.run`/`schedule.run-due`, 不修改 schedule/history, 不手动重放任务, 也只由 Pi 原生计时器执行; 同一会话多个 schedule 同时临近时只恢复一次.
+- 同一周期被 `/stop` 主动关闭后只抑制该周期, 不会立刻再次拉起; schedule 进入未来新周期后仍可正常预唤醒. 暂停、已完成和已过期周期不唤醒. 预唤醒后周期触发前实例异常退出时只做一次有限重试, 仍失败则停止该周期并去重告警, 后续周期不受影响.
+- 普通后台 worker 空闲达到 `runtime.backgroundIdleReleaseMs` (默认 30 分钟) 才自动释放; 仅由定时预唤醒拉起的 worker 在对应周期进入终态、无其它工作且经过异步交接静默窗口 (默认 60 秒, 等待原生异步子任务回写) 后可安全释放. 判断使用真实活动而非仅 Hub 状态: worker 必须处于 idle, Pi RPC `get_state` 的 `isStreaming`/`isCompacting`/`pendingMessageCount` 必须全部可核实且空闲, 并监听非 Hub 发起的 agent 生命周期活动. 路由入口会话、未落盘 session、存在 UI owner、durable queue 有 queued/processing/failed/interrupted 项、审核记录处于 approved/revision_requested/executing、schedule 有额外运行活动、临近触发或状态不确定时一律保留.
+- 释放与恢复复用 per-session 串行队列和实例身份校验; 关闭前在串行区内再次读取 `get_state` 并核对实例 ID, 仅优雅停止空闲 worker, 不中断 turn. 自动释放只移除 worker owner 和实例, 不清除微信 route、smart 默认目标或绑定; 与 `/stop` 主动关闭的语义保持区分. `/stop` 等显式关闭仍按原有生命周期处理.
+- 后台容量上限同时约束新建(`/new`)与恢复(`resume`)后台会话; 满载时只尝试回收上述可安全释放实例, 不挤掉运行中、排队或用户正在使用的会话. 纯待审核不要求进程在线, 审核决定到达后再恢复. 无法回收时返回容量错误, 并通过通知服务发送有界去重告警.
+- Gateway 启动/重启时只重新检查未来周期: 核查上次预唤醒/运行中的中断痕迹并发送 24 小时去重微信告警, 不重放执行结果不明的业务. 恢复残留实例时用 `processBirthId` 记录的启动时间核对操作系统进程启动时间: 明确是 PID 复用则只按已退出清理 registry; 无法探测或身份不明确时保守按存活处理并 fail-closed, 不会终止任何不明进程.
+- 已知边界: 项目共享 schedule (非 `sessionOnly`) 不由 Hub 唤醒, 也不会为它保活会话; 若某个因 `sessionOnly` 被唤醒的会话在同一项目中由 Pi 原生调度器同时装载了共享 schedule, 仍遵循 Pi 原生共享调度行为. Hub 只支持默认 `.pi/subagents/schedules` 存储位置; 关机错过的 catchUp=none 重复任务按下一未来周期预唤醒, 过期单次任务不唤醒. 若同一会话有已过期的 latest 任务, 暂停自动拉起并告警, 由用户决定是否恢复. 已在线的原生计时器在休眠恢复后可能延迟执行, Hub 不能阻止 Pi 自行触发; 没有独立系统休眠事件钩子, 依赖恢复后的下轮扫描; Windows PID 启动时间探测依赖 PowerShell CIM, 探测失败时保守保留; `get_state` 缺少严格字段、history 损坏或 schedule 扫描不确定时一律不释放. 兼容性和实测范围见「开发与验证」.
 
 ## 本机命令
 
@@ -469,6 +483,14 @@ Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册
   "notification": {
     "overflowPolicy": "queue"
   },
+  "runtime": {
+    "heartbeatIntervalMs": 5000,
+    "staleAfterMs": 20000,
+    "maxBackgroundWorkers": 4,
+    "maxQueuePerSession": 20,
+    "scheduleWakeLeadMs": 120000,
+    "backgroundIdleReleaseMs": 1800000
+  },
   "routing": {
     "mode": "direct",
     "routerSessionName": "智能路由",
@@ -478,7 +500,7 @@ Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册
 }
 ```
 
-`notification.overflowPolicy` 控制通知通道 token 过期后的处理策略: `queue` 为积压待续命后补发 (默认), `drop` 为直接拒绝并返回错误。`routing.mode` 为 `direct` 或 `smart`; `routing.routerSessionName` 指定智能路由 session 名称, `routing.routerProject` 可指定其项目 alias. `routing.context` 控制路由轮次注入的有界摘要: `recentTurns` 默认 5 条, `maxHistoryTokens` 默认 2000. 详见「通知入口」与「上下文预算与业务不重发」章节.
+`notification.overflowPolicy` 控制通知通道 token 过期后的处理策略: `queue` 为积压待续命后补发 (默认), `drop` 为直接拒绝并返回错误。`runtime` 中 `scheduleWakeLeadMs` 为定时预唤醒提前量 (默认 120000 毫秒, 正整数), `backgroundIdleReleaseMs` 为普通后台空闲自动释放阈值 (默认 1800000 毫秒, 正整数); `maxBackgroundWorkers` 同时用于新建与恢复后台 worker. `routing.mode` 为 `direct` 或 `smart`; `routing.routerSessionName` 指定智能路由 session 名称, `routing.routerProject` 可指定其项目 alias. `routing.context` 控制路由轮次注入的有界摘要: `recentTurns` 默认 5 条, `maxHistoryTokens` 默认 2000. 详见「通知入口」与「上下文预算与业务不重发」章节.
 
 缺省字段会使用安全默认值. 历史配置中的 `defaultMode` 字段为兼容旧配置保留, 不决定微信端 `/new` 的运行模式; `/new` 默认创建后台会话, 也可通过 `--mode ui` 显式创建可见 UI 会话. `wechat.credentialFile` 固定指向 manager 数据目录中的 `credentials.json`; reader 拒绝目录外路径、符号链接、未知 schema 或授权用户不匹配. QR 凭证只在文件不存在时 create-only 写入, 不读取或覆盖其他应用数据.
 
@@ -496,6 +518,8 @@ Windows 首次创建空 manager 目录时会关闭继承 ACL, 仅授权当前用
 - iLink `sendtyping` 仅提供 best-effort "正在输入"提示. Pi turn settled 后 Hub 发送一条完整最终回复, 不做 token 级微信流式回传.
 - 关闭服务后不会自动登录或生成 QR. 自动启动仅由 `autoStartOnWindowsLogon` 和当前用户登录启动项控制.
 - 可见 UI 模式在执行前校验平台和 `wt.exe`, 校验不通过即阻塞, 不产生半启动进程.
+- 自动释放与定时预唤醒只作用于已授权项目和 registry 登记的真实会话文件, 不编辑 schedule/session 文件, 不终止任意进程; 无法确认空闲、任务完成或实例身份时一律保留.
+- 定时唤醒与中断告警只发送脱敏后的项目 alias、schedule 摘要、状态与原因, 不包含会话正文、凭证或任意文件路径; 告警去重状态保存在 manager 目录的 `lifecycle-state.json` (仅当前 Gateway lease 可写).
 
 ## 常见问题
 
@@ -537,13 +561,13 @@ npm test
 npm run test:pi-runtime
 ```
 
-当前自动化测试覆盖配置/索引迁移、Gateway IPC 和 detached daemon 启动失败保护、Windows 登录任务参数、前后台 session handoff、durable queue、iLink fake transport、typing indicator、凭证隔离、UI 模式平台阻塞和 worker 生命周期. `npm test` 使用 fake Pi/iLink, 不访问真实微信服务、不启动真实 Windows Terminal, 也不调用模型. 条件 ACL 集成测试默认跳过, 可单独启用:
+当前自动化测试覆盖配置/索引迁移、Gateway IPC 和 detached daemon 启动失败保护、Windows 登录任务参数、前后台 session handoff、durable queue、iLink fake transport、typing indicator、凭证隔离、UI 模式平台阻塞、worker 生命周期, 以及定时预唤醒/同周期关闭抑制/并发回滚/重启核查去重/空闲自动释放/容量回收/PID 复用恢复的正反与边界回归. `npm test` 使用 fake Pi/iLink 和隔离临时目录, 不访问真实微信服务、不启动真实 Windows Terminal, 也不调用模型或真实定时任务. 条件 ACL 集成测试默认跳过, 可单独启用:
 
 ```bash
 PI_WECHAT_VERIFY_WINDOWS_ACL=1 node --experimental-transform-types --test --test-name-pattern="Windows manager ACL integration" tests/credential-store.test.ts
 ```
 
-Pi RPC smoke 使用隔离配置检查扩展命令注册, 不访问真实账号凭证. 版本兼容范围和 CI 矩阵见 `package.json` 的 `piCompatibility` 与 `.github/workflows/pi-compat.yml`.
+Pi RPC smoke 使用隔离配置检查扩展命令注册, 不访问真实账号凭证. 版本兼容范围和 CI 矩阵见 `package.json` 的 `piCompatibility` 与 `.github/workflows/pi-compat.yml`. 独立隔离验证: Pi 0.85.1 与 1.10.0 均能恢复会话、读取真实 `get_state` 并释放空闲实例. 原生定时触发使用 Pi 1.10.0 + pi-subagents 0.90.0 验证; 仓库内的旧 Pi 0.85.1 加载该插件缺少 `toToolDeclaration`, 不能用这一组合执行定时任务. 系统睡眠、断电和实际 PID 复用未做破坏性实测.
 
 设计背景见 `docs/implementation-spec.md` 与 `docs/decisions/`.
 

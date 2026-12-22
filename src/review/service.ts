@@ -95,6 +95,24 @@ export class ReviewService {
   }
 
   /**
+   * 仅保护已认领的审核续接. 纯待审记录已持久化, 收到决定时再恢复来源会话.
+   *
+   * @param sessionId 来源 Pi session ID.
+   * @returns 存在待处理或执行中的续接时返回 true; 读取失败时保守返回 true.
+   */
+  async hasPendingOrActiveContinuation(sessionId: string): Promise<boolean> {
+    try {
+      const snapshot = await this.store.read();
+      return Object.values(snapshot.records).some((record) =>
+        record.sourceSessionId === sessionId &&
+        (record.status === "approved" || record.status === "revision_requested" || record.status === "executing"),
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  /**
    * 按用户决定更新审核状态, 并在需要时续接来源会话。
    *
    * 状态比对与落盘在同一 store 写锁内完成, 只有一个决定可成功; 状态落盘后

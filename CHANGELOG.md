@@ -4,7 +4,30 @@
 
 ## [未发布]
 
-暂无.
+### 新增
+
+- **后台生命周期管理**: Gateway 在持有 lease 期间以 10 秒有界轮询执行定时预唤醒、任务中断核查与空闲 worker 自动释放.
+- **原生 `sessionOnly` 定时任务预唤醒**: 仅扫描已授权项目默认路径 `.pi/subagents/schedules` 中可核实的 `sessionOnly` schedule, 提前 `runtime.scheduleWakeLeadMs` (默认 2 分钟) 按需恢复原会话或复用在线 owner; 不调用 `schedule.run`, 不修改 schedule/history, 不手动重放业务, 由 Pi 原生计时器执行. 同周期主动关闭只抑制当前周期, 后续周期仍可唤醒; 暂停、过期、已完成、项目共享、软链接、损坏文件及 owner/cwd/session id 不一致均跳过.
+- **后台空闲自动释放**: 普通后台 worker 空闲 `runtime.backgroundIdleReleaseMs` (默认 30 分钟) 后自动释放; 仅定时预唤醒实例在周期终态且经过 60 秒异步静默窗口且无其他工作后可释放. 释放前在 per-session 串行区复核实例身份、worker idle、`get_state` 的 `isStreaming`/`isCompacting`/`pendingMessageCount` 与非 Hub agent 活动; 保护路由入口、未落盘会话、UI owner、durable queue 活动、已认领的审核续接、临近 schedule 及不确定状态. 自动释放不清除 route/默认目标/绑定.
+- **容量回收**: `maxBackgroundWorkers` 统一约束新建与恢复; 满载时仅尝试释放可安全释放的空闲 worker, 不挤掉用户、排队、运行中或待审核会话, 无法回收时发送有界去重告警.
+- **重启与异常恢复核查**: 启动/恢复时仅核查未来周期并去重发送 24 小时微信告警; 进程身份使用 `processBirthId` 比对操作系统启动时间, PID 复用只清理 registry, 探测失败保守判活且不终止不明进程.
+- **持久生命周期状态与告警去重**: `lifecycle-state.json` 按 Gateway lease 原子持久化预唤醒、抑制、实例来源和告警去重记录; 告警仅含脱敏项目 alias 与任务摘要.
+
+### 变更
+
+- 新增 `runtime.scheduleWakeLeadMs` (默认 120000 毫秒) 与 `runtime.backgroundIdleReleaseMs` (默认 1800000 毫秒) 正整数校验配置.
+- 后台 RPC worker 与 UI bridge 记录真实 agent 生命周期活动时间, 并增加 `get_state`/`runtime_state` 空闲复核.
+- Gateway 恢复流程用进程启动时间识别 PID 复用, 并在 `/stop` 等主动关闭路径记录同周期唤醒抑制.
+
+### 测试
+
+- 新增 `tests/background-lifecycle.test.ts`, 覆盖定时预唤醒正反边界、同周期关闭抑制、并发回滚、预唤醒重试上限、重启核查与告警去重、空闲/容量释放保护、真实 fake worker `get_state` 与 per-session 串行、PID 复用恢复.
+- 全量 `npm test` 294 条, 291 通过 / 0 失败 / 3 跳过; `npm run typecheck` 与 `git diff --check` 通过.
+
+### 升级提示
+
+- 升级后需重启 Pi TUI 并执行 `/wx restart`, 让 daemon 运行新代码.
+- 真实 Pi 定时触发、Pi 0.85.1/1.10.0 `get_state`/`agent_settled` 差异、系统休眠恢复与 Windows CIM 真实 PID 探测未用真实环境验证, 探测不确定时按保守策略保留 worker.
 
 ## [0.1.6] - 2026-12-17
 

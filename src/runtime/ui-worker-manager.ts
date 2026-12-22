@@ -528,6 +528,43 @@ export class UiWorkerManager {
   }
 
   /**
+   * 查询指定 UI worker 的原生空闲与待处理消息状态.
+   *
+   * @param sessionId Pi session ID.
+   * @param instanceId 可选的指定实例 ID.
+   * @returns 运行时快照; 未连接或响应无效时返回 undefined.
+   */
+  async getWorkerRuntimeState(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<{
+    idle: boolean;
+    hasPendingMessages: boolean;
+    lastAgentActivityAt?: string;
+  } | undefined> {
+    try {
+      const connection = await this.resolveUiConnection(sessionId, instanceId);
+      const response = await connection.request("runtime_state", {}, 3000);
+      if (
+        !isRecord(response) ||
+        typeof response.idle !== "boolean" ||
+        typeof response.hasPendingMessages !== "boolean"
+      ) {
+        return undefined;
+      }
+      return {
+        idle: response.idle,
+        hasPendingMessages: response.hasPendingMessages,
+        ...(typeof response.lastAgentActivityAt === "string"
+          ? { lastAgentActivityAt: response.lastAgentActivityAt }
+          : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * 检查 registry owner 是否已拥有可用 IPC connection。
    *
    * @param instanceId UI worker instance ID。

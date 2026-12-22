@@ -15,7 +15,7 @@ import { IlinkCursorStore } from "./wechat-ilink/cursor-store.ts";
 import { GatewayLease } from "../registry/gateway-lease.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { GatewayStatusRecord, RouteRecord, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
-import { isProcessAlive } from "../system/process-liveness.ts";
+import { isRecordedProcessAlive } from "../system/process-liveness.ts";
 import { ContextTokenStore } from "./notification/context-token-store.ts";
 import { NotificationService } from "./notification/notification-service.ts";
 import { NotificationIngressServer } from "./notification/notification-ingress-server.ts";
@@ -30,6 +30,7 @@ import { SmartRouterService } from "../router/smart-router-service.ts";
 import { RouterTurnStore } from "../router/router-turn-store.ts";
 import { RouterCoordinator } from "../router/router-coordinator.ts";
 import { SessionLifecycleService } from "./session-lifecycle-service.ts";
+import { BackgroundLifecycleCoordinator } from "../lifecycle/background-lifecycle-coordinator.ts";
 import { SessionModelStore } from "../router/model-store.ts";
 import { SessionModelService } from "../router/session-model-service.ts";
 import { WechatHistory, previewContent } from "../router/wechat-history.ts";
@@ -92,6 +93,8 @@ export class GatewayRuntime extends EventEmitter {
     private readonly smartRouter: SmartRouterService,
     private readonly sessionLifecycle: SessionLifecycleService,
     private readonly reviewService: ReviewService,
+    private readonly lifecycleCoordinator: BackgroundLifecycleCoordinator,
+    private readonly processIdentityChecker: ((instance: WorkerInstanceRecord) => Promise<boolean> | boolean) | undefined,
     private readonly channel: IlinkChannelAdapter,
     private readonly notificationService?: NotificationService,
     private readonly notificationIngress?: NotificationIngressServer,
@@ -129,6 +132,7 @@ export class GatewayRuntime extends EventEmitter {
     uiIpcEndpoint?: string;
     uiPlatform?: NodeJS.Platform;
     credentialStoreOptions?: ConstructorParameters<typeof IlinkCredentialStore>[2];
+    processIdentityChecker?: (instance: WorkerInstanceRecord) => Promise<boolean> | boolean;
   }): Promise<GatewayRuntime> {
     let config: ManagerConfiguration;
     try {
@@ -210,12 +214,6 @@ export class GatewayRuntime extends EventEmitter {
         gatewayWorkerManager,
         sessionModels,
       );
-      const sessionLifecycle = new SessionLifecycleService({
-        configStore: options.configStore,
-        projectService: options.projectService,
-        registry,
-        workerManager: gatewayWorkerManager,
-      });
       const routerStore = new RouterTurnStore(dataDirectory, lease);
       const routeRegistry = registry;
       // smart 首轮可能还未绑定路由会话, 不能把未绑定的微信入口当作 direct 放行.
@@ -242,6 +240,25 @@ export class GatewayRuntime extends EventEmitter {
         gatewayWorkerManager,
         (sessionId, message) => smartRouter.promptWithFallback(sessionId, message, undefined, false, false),
       );
+      const lifecycleCoordinator = new BackgroundLifecycleCoordinator({
+        configStore: options.configStore,
+        projectService: options.projectService,
+        registry,
+        lease,
+        workerManager: gatewayWorkerManager,
+        backgroundWorkers: workerManager,
+        queue,
+        reviews: reviewService,
+        alertSink: notificationService,
+      });
+      workerManager.setCapacityReclaimer((context) => lifecycleCoordinator.reclaimCapacity(context));
+      const sessionLifecycle = new SessionLifecycleService({
+        configStore: options.configStore,
+        projectService: options.projectService,
+        registry,
+        workerManager: gatewayWorkerManager,
+        onSessionStopped: (session) => lifecycleCoordinator.recordManualStop(session),
+      });
       const routerCoordinator = new RouterCoordinator({
         smartRouter, store: routerStore, registry, workerManager: gatewayWorkerManager,
         configStore: options.configStore, sessionLifecycle, reviews: reviewService,
@@ -283,6 +300,8 @@ export class GatewayRuntime extends EventEmitter {
         smartRouter,
         sessionLifecycle,
         reviewService,
+        lifecycleCoordinator,
+        options.processIdentityChecker,
         channel,
         notificationService,
         notificationIngress,
@@ -691,6 +710,7 @@ export class GatewayRuntime extends EventEmitter {
     if (this.currentState === "starting") {
       await this.setState("online");
     }
+    await this.lifecycleCoordinator.start().catch(() => undefined);
     this.heartbeatTimer = setInterval(() => {
       void this.refreshHeartbeat();
       // 续命提醒: 距 token 过期不足 4 小时时 best-effort 提醒一次。
@@ -726,7 +746,10 @@ export class GatewayRuntime extends EventEmitter {
           `worker ${instance.instanceId} 引用了不存在的 session 索引; 保留 registry 并拒绝启动。`,
         );
       }
-      if (!isProcessAlive(instance.pid)) {
+      const processAlive = this.processIdentityChecker
+        ? await this.processIdentityChecker(instance)
+        : isRecordedProcessAlive(instance.pid, instance.processBirthId);
+      if (!processAlive) {
         deadInstances.push(instance);
       } else if (instance.mode === "ui" && this.uiWorkerManager.isSupported) {
         if (instance.state === "stale" || instance.state === "stopping") {
@@ -750,6 +773,7 @@ export class GatewayRuntime extends EventEmitter {
         ? failedReattach.reason
         : new GatewayRuntimeError("live_worker_detected", "活跃 UI worker 未能安全重连, Gateway 拒绝启动。");
     }
+    await this.lifecycleCoordinator.reportInterruptedWorkers(deadInstances).catch(() => undefined);
     await Promise.all(deadInstances.map((instance) =>
       this.registry.removeInstance(instance.instanceId),
     ));
@@ -910,6 +934,7 @@ export class GatewayRuntime extends EventEmitter {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
+    await this.lifecycleCoordinator.stop().catch(() => undefined);
     let statusWriteFailed = false;
     try {
       await this.registry.setGateway(this.toGatewayRecord("stopping"));
@@ -1015,6 +1040,7 @@ export class GatewayRuntime extends EventEmitter {
     }
     this.currentState = "lease_lost";
     this.emit("status_change", this.currentState);
+    await this.lifecycleCoordinator.stop().catch(() => undefined);
     await this.channel.stop().catch(() => undefined);
     await this.queue.waitForIdle().catch(() => undefined);
     await this.gatewayWorkerManager.stopAll().catch(() => undefined);

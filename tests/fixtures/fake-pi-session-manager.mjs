@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
@@ -13,6 +14,9 @@ let sessionFile = requestedSessionFile
     );
 let sessionId = `fake-${process.pid}`;
 let sessionName = valueAfter("--name");
+let getStateCount = 0;
+const activityFile = process.env.PI_FAKE_ACTIVITY_FILE;
+const emitAgentOnGetState = process.env.PI_FAKE_AGENT_ON_GET_STATE === "1";
 
 if (requestedSessionFile) {
   try {
@@ -39,8 +43,32 @@ function send(record) {
   process.stdout.write(`${JSON.stringify(record)}\n`);
 }
 
+function readActivity() {
+  const fallback = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+  if (!activityFile) {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(activityFile, "utf8"));
+    return {
+      isStreaming: typeof parsed.isStreaming === "boolean" ? parsed.isStreaming : false,
+      isCompacting: typeof parsed.isCompacting === "boolean" ? parsed.isCompacting : false,
+      pendingMessageCount: typeof parsed.pendingMessageCount === "number" ? parsed.pendingMessageCount : 0,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 async function handle(command) {
   if (command.type === "get_state") {
+    getStateCount += 1;
+    if (emitAgentOnGetState && getStateCount > 1) {
+      send({ type: "agent_start" });
+      send({ type: "agent_end" });
+      send({ type: "agent_settled" });
+    }
+    const activity = readActivity();
     send({
       type: "response",
       id: command.id,
@@ -50,7 +78,9 @@ async function handle(command) {
         sessionId,
         sessionFile,
         ...(sessionName ? { sessionName } : {}),
-        isStreaming: false,
+        isStreaming: activity.isStreaming,
+        isCompacting: activity.isCompacting,
+        pendingMessageCount: activity.pendingMessageCount,
       },
     });
     return;

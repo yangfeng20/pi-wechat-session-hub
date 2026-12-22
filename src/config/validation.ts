@@ -315,6 +315,8 @@ function validateRuntime(value: unknown): RuntimeConfiguration {
     "staleAfterMs",
     "maxBackgroundWorkers",
     "maxQueuePerSession",
+    "scheduleWakeLeadMs",
+    "backgroundIdleReleaseMs",
   ];
   for (const field of fields) {
     const fieldValue = runtime[field];

@@ -56,6 +56,7 @@ export class PiRpcError extends Error {
  */
 export class PiRpcClient extends EventEmitter {
   readonly pid: number | undefined;
+  readonly spawnedAt: number;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly requestTimeoutMs: number;
   private readonly maxRecordBytes: number;
@@ -81,6 +82,7 @@ export class PiRpcClient extends EventEmitter {
     super();
     this.child = child;
     this.pid = child.pid;
+    this.spawnedAt = Date.now();
     this.requestTimeoutMs = requestTimeoutMs;
     this.maxRecordBytes = maxRecordBytes;
     this.closed = new Promise((resolveClosed) => {

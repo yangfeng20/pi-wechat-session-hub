@@ -53,6 +53,8 @@ export function createDefaultConfiguration(
       staleAfterMs: 20000,
       maxBackgroundWorkers: 4,
       maxQueuePerSession: 20,
+      scheduleWakeLeadMs: 2 * 60 * 1000,
+      backgroundIdleReleaseMs: 30 * 60 * 1000,
     },
     notification: createDefaultNotificationConfiguration(),
     routing: createDefaultRoutingConfiguration(),

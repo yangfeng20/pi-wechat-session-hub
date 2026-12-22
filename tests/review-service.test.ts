@@ -95,6 +95,7 @@ test("decide 在锁内原子认领, 并发不同操作只有一方续接一次",
     sourceSessionId: "session-1",
     continuation: { onApprovePrompt: "执行发布", onChangesRequestedPrompt: "按意见修改" },
   });
+  assert.equal(await service.hasPendingOrActiveContinuation(record.sourceSessionId), false);
   const [approve, changes] = await Promise.all([
     service.decide(record.reviewId, "approve", undefined, 1),
     service.decide(record.reviewId, "request_changes", "补充范围", 1),

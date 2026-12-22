@@ -125,7 +125,7 @@ function runtimeOptions(
   invocation: PiCliInvocation = { command: process.execPath, args: [] },
   extra: Partial<Pick<
     Parameters<typeof GatewayRuntime.start>[0],
-    "uiWorkerLauncher" | "uiWorkerCapability" | "uiIpcEndpoint" | "uiPlatform" | "lease"
+    "uiWorkerLauncher" | "uiWorkerCapability" | "uiIpcEndpoint" | "uiPlatform" | "lease" | "processIdentityChecker"
   >> = {},
 ) {
   return {
@@ -719,6 +719,82 @@ test("Gateway runtime 拒绝活跃旧 worker 且不清除 owner/route 记录", a
     assert.equal(unchanged.routes["wechat-user-route"].generation, 3);
     await verifyLease.release();
   } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("Gateway runtime 恢复时通过进程身份识别 PID 复用并清理旧 owner, 不误杀存活进程", async () => {
+  const fixture = await createRuntimeFixture();
+  const lease = await GatewayLease.acquire(fixture.managerDirectory);
+  const registry = new ManagerRegistry(fixture.managerDirectory, lease);
+  const sessionFile = join(fixture.root, "pid-reused-session.jsonl");
+  await writeFile(
+    sessionFile,
+    `${JSON.stringify({ type: "session", version: 3, id: "pid-reused-session", cwd: join(fixture.root, "projects", "demo") })}\n`,
+    "utf8",
+  );
+  const now = new Date().toISOString();
+  const instance: WorkerInstanceRecord = {
+    instanceId: "reused-pid-worker",
+    pid: process.pid,
+    processBirthId: `${process.pid}:${Date.now() - 24 * 60 * 60_000}`,
+    sessionId: "pid-reused-session",
+    sessionFile,
+    cwd: join(fixture.root, "projects", "demo"),
+    projectAlias: "demo",
+    mode: "background",
+    state: "idle",
+    heartbeatAt: now,
+  };
+  const session: SessionIndexRecord = {
+    sessionId: instance.sessionId,
+    sessionFile,
+    cwd: instance.cwd,
+    projectAlias: "demo",
+    mode: "background",
+    state: "active",
+    lastActivityAt: now,
+  };
+  await registry.upsertInstance(instance);
+  await registry.upsertSession(session);
+  await lease.release();
+
+  let pollStarted!: () => void;
+  const polled = new Promise<void>((resolveStarted) => {
+    pollStarted = resolveStarted;
+  });
+  const fetcher: typeof fetch = async (_input, init) => {
+    pollStarted();
+    const signal = init?.signal as AbortSignal;
+    return new Promise<Response>((_resolveResponse, rejectResponse) => {
+      const rejectOnAbort = (): void => rejectResponse(new DOMException("已取消", "AbortError"));
+      if (signal.aborted) {
+        rejectOnAbort();
+        return;
+      }
+      signal.addEventListener("abort", rejectOnAbort, { once: true });
+    });
+  };
+  let runtime: GatewayRuntime | undefined;
+  const checked: WorkerInstanceRecord[] = [];
+  try {
+    runtime = await GatewayRuntime.start(runtimeOptions(fixture, fetcher, undefined, {
+      processIdentityChecker: (candidate) => {
+        checked.push(candidate);
+        return candidate.instanceId !== instance.instanceId;
+      },
+    }));
+    await polled;
+    assert.equal(runtime.status, "online");
+    assert.deepEqual(checked.map((candidate) => candidate.instanceId), [instance.instanceId]);
+    const recovered = await registry.readSnapshot();
+    assert.equal(recovered.instances[instance.instanceId], undefined);
+    assert.equal(recovered.sessions[session.sessionId]?.state, "saved");
+    const events = await readFile(join(fixture.managerDirectory, "events.jsonl"), "utf8");
+    assert.ok(events.includes("\"staleWorkerCount\":1"));
+    await runtime.stop();
+  } finally {
+    await runtime?.stop().catch(() => undefined);
     await rm(fixture.root, { recursive: true, force: true });
   }
 });

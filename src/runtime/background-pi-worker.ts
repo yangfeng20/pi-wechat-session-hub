@@ -37,6 +37,15 @@ export interface BackgroundPiSessionInfo {
   name?: string;
 }
 
+/** 通过 Pi RPC get_state 核实的运行时活动快照. */
+export interface PiRuntimeActivitySnapshot {
+  sessionId?: string;
+  sessionFile?: string;
+  isStreaming: boolean;
+  isCompacting: boolean;
+  pendingMessageCount: number;
+}
+
 /**
  * 表示后台 Pi worker 当前不可接受消息。
  */
@@ -61,6 +70,13 @@ export class BackgroundPiWorker extends EventEmitter {
   private currentState: WorkerState = "idle";
   private readonly turnTimeoutMs: number | undefined;
   private readonly shutdownTimeoutMs: number;
+  private lastAgentActivityAtMs?: number;
+  private activityVersion = 0;
+
+  /** 同毫秒内开始并结束的原生任务也会改变活动代次. */
+  get agentActivityVersion(): number {
+    return this.activityVersion;
+  }
 
   /**
    * 创建已完成 Pi RPC 握手的后台 worker。
@@ -83,6 +99,14 @@ export class BackgroundPiWorker extends EventEmitter {
     this.shutdownTimeoutMs = shutdownTimeoutMs;
     this.currentState = client.isClosed ? "stale" : "idle";
     client.on("process_exit", () => this.setState("stale"));
+    // 记录所有来源的 agent 生命周期活动, 包括非 Hub 发起的原生定时任务.
+    const recordAgentActivity = (): void => {
+      this.activityVersion++;
+      this.lastAgentActivityAtMs = Date.now();
+    };
+    client.on("agent_start", recordAgentActivity);
+    client.on("agent_end", recordAgentActivity);
+    client.on("agent_settled", recordAgentActivity);
   }
 
   /**
@@ -147,7 +171,7 @@ export class BackgroundPiWorker extends EventEmitter {
       const info: BackgroundPiSessionInfo = {
         instanceId: randomUUID(),
         pid,
-        processBirthId: `${pid}:${Date.now()}`,
+        processBirthId: `${pid}:${client.spawnedAt}`,
         sessionId,
         sessionFile,
         cwd: options.cwd,
@@ -176,6 +200,54 @@ export class BackgroundPiWorker extends EventEmitter {
    */
   get state(): WorkerState {
     return this.currentState;
+  }
+
+  /**
+   * 最近一次 Pi agent 生命周期活动时间, 包含非 Hub 发起的 turn.
+   *
+   * @returns 毫秒时间戳或 undefined.
+   */
+  get lastAgentActivityAt(): number | undefined {
+    return this.lastAgentActivityAtMs;
+  }
+
+  /**
+   * 通过 Pi RPC get_state 读取当前活动快照, 不向 session 写入消息.
+   *
+   * 字段缺失、类型异常或 RPC 失败时返回 undefined, 调用方必须按不确定处理.
+   *
+   * @param timeoutMs 单次查询超时毫秒数.
+   * @returns 运行时活动快照或 undefined.
+   */
+  async getRuntimeActivity(timeoutMs = 3000): Promise<PiRuntimeActivitySnapshot | undefined> {
+    if (this.currentState === "stale" || this.currentState === "stopping" || this.client.isClosed) {
+      return undefined;
+    }
+    try {
+      const response = await this.client.request({ type: "get_state" }, timeoutMs);
+      const data = asRecord(response.data);
+      if (!data) {
+        return undefined;
+      }
+      if (
+        typeof data.isStreaming !== "boolean" ||
+        typeof data.isCompacting !== "boolean" ||
+        typeof data.pendingMessageCount !== "number" ||
+        !Number.isInteger(data.pendingMessageCount) ||
+        data.pendingMessageCount < 0
+      ) {
+        return undefined;
+      }
+      return {
+        ...(typeof data.sessionId === "string" ? { sessionId: data.sessionId } : {}),
+        ...(typeof data.sessionFile === "string" ? { sessionFile: data.sessionFile } : {}),
+        isStreaming: data.isStreaming,
+        isCompacting: data.isCompacting,
+        pendingMessageCount: data.pendingMessageCount,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   /**

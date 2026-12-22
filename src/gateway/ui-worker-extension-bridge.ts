@@ -80,6 +80,7 @@ export class UiWorkerExtensionBridge {
   private latestAssistantText = "";
   private latestModelError: WorkerModelError | undefined;
   private pendingPrompt?: PendingUiPrompt;
+  private lastAgentActivityAtMs?: number;
   private readonly idleWaiters = new Set<() => void>();
   private readonly launchId: string;
   private readonly instanceId: string;
@@ -191,6 +192,7 @@ export class UiWorkerExtensionBridge {
    * @returns 无返回值。
    */
   onAgentStart(): void {
+    this.lastAgentActivityAtMs = Date.now();
     if (this.pendingPrompt?.remoteTurnStarted) {
       this.latestAssistantText = "";
       this.latestModelError = undefined;
@@ -246,6 +248,7 @@ export class UiWorkerExtensionBridge {
    * @returns 无返回值。
    */
   onAgentSettled(): void {
+    this.lastAgentActivityAtMs = Date.now();
     const pending = this.pendingPrompt;
     if (pending?.remoteTurnStarted) {
       this.pendingPrompt = undefined;
@@ -424,6 +427,9 @@ export class UiWorkerExtensionBridge {
     if (method === "prompt") {
       return this.handlePrompt(params);
     }
+    if (method === "runtime_state") {
+      return this.handleRuntimeState();
+    }
     if (method === "inspect_models") {
       return this.handleInspectModels();
     }
@@ -459,6 +465,27 @@ export class UiWorkerExtensionBridge {
       return { accepted: true };
     }
     throw new UiWorkerIpcError("invalid_frame", "Gateway 调用了未知 UI worker 方法。 ");
+  }
+
+  /**
+   * 返回当前 Pi TUI 的原生空闲与待处理消息状态, 供 Gateway 判断真实忙碌程度.
+   *
+   * @returns 不包含消息正文的运行时快照.
+   */
+  private handleRuntimeState(): unknown {
+    if (!this.context) {
+      throw new UiWorkerIpcError("worker_disconnected", "UI worker session context 不可用。 ");
+    }
+    const hasPendingMessages = typeof this.context.hasPendingMessages === "function"
+      ? this.context.hasPendingMessages()
+      : false;
+    return {
+      idle: this.context.isIdle(),
+      hasPendingMessages,
+      ...(this.lastAgentActivityAtMs !== undefined
+        ? { lastAgentActivityAt: new Date(this.lastAgentActivityAtMs).toISOString() }
+        : {}),
+    };
   }
 
   /**

@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { stat } from "node:fs/promises";
-import { BackgroundPiWorker } from "./background-pi-worker.ts";
+import { BackgroundPiWorker, type PiRuntimeActivitySnapshot } from "./background-pi-worker.ts";
 import type { PiCliInvocation } from "./pi-cli.ts";
 import type { WorkerModel } from "./worker-model.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
@@ -63,6 +63,8 @@ export class BackgroundWorkerManager {
   private readonly stoppingSessions = new Set<string>();
   private startQueue: Promise<void> = Promise.resolve();
   private readonly sessionQueues = new Map<string, Promise<void>>();
+  private readonly sessionQueueDepths = new Map<string, number>();
+  private capacityReclaimer?: (context: { maxWorkers: number; activeCount: number }) => Promise<void>;
 
   /**
    * 创建后台 worker 管理器。
@@ -90,16 +92,7 @@ export class BackgroundWorkerManager {
   async startNew(projectAlias: string, name?: string): Promise<SessionIndexRecord> {
     return this.withStartQueue(async () => {
       const project = await this.projectService.resolve(projectAlias);
-      const snapshot = await this.registry.readSnapshot();
-      const activeBackgroundCount = Object.values(snapshot.instances).filter((instance) =>
-        instance.mode === "background" && instance.state !== "stale" && instance.state !== "stopping",
-      ).length;
-      if (activeBackgroundCount >= this.maxBackgroundWorkers) {
-        throw new BackgroundWorkerManagerError(
-          "max_background_workers",
-          `后台 worker 数量已达到上限 ${this.maxBackgroundWorkers}。`,
-        );
-      }
+      await this.ensureBackgroundCapacity();
 
       const worker = await BackgroundPiWorker.start({
         invocation: this.invocation,
@@ -179,6 +172,9 @@ export class BackgroundWorkerManager {
           "session_not_saved",
           `session ${sessionId} 尚无 Pi session JSONL 文件; 先向活跃 worker 发送一条消息后才能恢复。`,
         );
+      }
+      if (mode === "background") {
+        await this.ensureBackgroundCapacity();
       }
       const project = await this.projectService.resolveSession(session.projectAlias, session.cwd);
       const worker = await BackgroundPiWorker.start({
@@ -423,6 +419,189 @@ export class BackgroundWorkerManager {
   }
 
   /**
+   * 配置容量满载时尝试安全回收的通知回调, 不用于抢占用户正在使用的 worker。
+   *
+   * @param reclaimer 回收回调, 返回后由本管理器重新计数。
+   * @returns 无返回值。
+   */
+  setCapacityReclaimer(
+    reclaimer: ((context: { maxWorkers: number; activeCount: number }) => Promise<void>) | undefined,
+  ): void {
+    this.capacityReclaimer = reclaimer;
+  }
+
+  /**
+   * 读取指定后台 worker 的 Pi 运行时活动快照与最近 agent 活动时间.
+   *
+   * @param sessionId Pi session ID.
+   * @param instanceId 可选的指定实例 ID, 防止检查到同 session 的其他 runtime.
+   * @returns 活动快照; worker 不存在、身份不匹配或 get_state 无法确认时返回 undefined.
+   */
+  async getWorkerActivity(
+    sessionId: string,
+    instanceId?: string,
+  ): Promise<{
+    workerState: WorkerState;
+    runtime?: PiRuntimeActivitySnapshot;
+    lastAgentActivityAt?: number;
+  } | undefined> {
+    const worker = this.workers.get(sessionId);
+    if (!worker || (instanceId !== undefined && worker.info.instanceId !== instanceId)) {
+      return undefined;
+    }
+    const runtime = await worker.getRuntimeActivity();
+    return {
+      workerState: worker.state,
+      ...(runtime ? { runtime } : {}),
+      ...(worker.lastAgentActivityAt !== undefined
+        ? { lastAgentActivityAt: worker.lastAgentActivityAt }
+        : {}),
+    };
+  }
+
+  /**
+   * 停止尚未提交给调用方的空闲后台 worker, 用于关停或同周期手动关闭与预唤醒并发时的回滚.
+   *
+   * 仅在实例身份匹配且 get_state 确认空闲时优雅关闭, 不中断运行中的任务.
+   *
+   * @param sessionId Pi session ID.
+   * @param instanceId 需要回滚的 worker 实例 ID.
+   * @returns 实际停止该空闲实例时返回 true; 实例已变化或正在运行时返回 false.
+   */
+  async stopUncommittedWorker(sessionId: string, instanceId: string): Promise<boolean> {
+    return this.withSessionQueue(sessionId, async () => {
+      if ((this.sessionQueueDepths.get(sessionId) ?? 0) > 1) {
+        return false;
+      }
+      const worker = this.workers.get(sessionId);
+      if (!worker || worker.info.instanceId !== instanceId || worker.state !== "idle") {
+        return false;
+      }
+      const runtime = await worker.getRuntimeActivity();
+      if (!runtime || runtime.isStreaming || runtime.isCompacting || runtime.pendingMessageCount > 0 ||
+          worker.lastAgentActivityAt !== undefined || (this.sessionQueueDepths.get(sessionId) ?? 0) > 1) {
+        return false;
+      }
+      this.stoppingSessions.add(sessionId);
+      try {
+        await worker.shutdown({ abortRunning: false });
+        this.workers.delete(sessionId);
+        await this.registry.removeInstance(worker.info.instanceId);
+        const session = await this.findSession(sessionId);
+        await this.syncSessionAfterOwnerChange({
+          ...session,
+          lastActivityAt: new Date().toISOString(),
+        });
+        await this.registry.appendEvent("worker.wake_aborted", {
+          sessionId,
+          instanceId: worker.info.instanceId,
+        });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.stoppingSessions.delete(sessionId);
+      }
+    });
+  }
+
+  /**
+   * 仅当实例身份、Pi 空闲状态与调用方安全复核全部通过时优雅释放后台 worker.
+   *
+   * 校验与关闭在同一 per-session 串行区内完成, 关闭前再次调用 get_state 并复核实例身份,
+   * 不中断任何 turn, 不清除微信 route 或 smart 默认目标.
+   *
+   * @param sessionId Pi session ID.
+   * @param instanceId 调用方观察到的 worker 实例 ID.
+   * @param guard 在串行区内执行的安全复核回调.
+   * @returns 是否释放及未释放原因.
+   */
+  async releaseIdleIfEligible(
+    sessionId: string,
+    instanceId: string,
+    guard: (context: {
+      workerState: WorkerState;
+      runtime: PiRuntimeActivitySnapshot;
+      lastAgentActivityAt?: number;
+    }) => Promise<{ eligible: boolean; reason: string }>,
+  ): Promise<{ released: boolean; reason?: string }> {
+    return this.withSessionQueue(sessionId, async () => {
+      if ((this.sessionQueueDepths.get(sessionId) ?? 0) > 1) {
+        return { released: false, reason: "session_operation_pending" };
+      }
+      const worker = this.workers.get(sessionId);
+      if (!worker || worker.info.instanceId !== instanceId) {
+        return { released: false, reason: "instance_changed" };
+      }
+      if (worker.state !== "idle") {
+        return { released: false, reason: "worker_not_idle" };
+      }
+      const version = worker.agentActivityVersion;
+      const runtime = await worker.getRuntimeActivity();
+      if (!runtime) {
+        return { released: false, reason: "runtime_unknown" };
+      }
+      if (runtime.isStreaming || runtime.isCompacting || runtime.pendingMessageCount > 0) {
+        return { released: false, reason: "pi_not_idle" };
+      }
+      let decision: { eligible: boolean; reason: string };
+      try {
+        decision = await guard({
+          workerState: worker.state,
+          runtime,
+          ...(worker.lastAgentActivityAt !== undefined
+            ? { lastAgentActivityAt: worker.lastAgentActivityAt }
+            : {}),
+        });
+      } catch {
+        return { released: false, reason: "guard_failed" };
+      }
+      if (!decision.eligible) {
+        return { released: false, reason: decision.reason };
+      }
+      const finalRuntime = await worker.getRuntimeActivity();
+      if (
+        !finalRuntime ||
+        finalRuntime.isStreaming ||
+        finalRuntime.isCompacting ||
+        finalRuntime.pendingMessageCount > 0
+      ) {
+        return { released: false, reason: "pi_not_idle_recheck" };
+      }
+      if (
+        this.workers.get(sessionId) !== worker ||
+        worker.info.instanceId !== instanceId ||
+        worker.state !== "idle"
+      ) {
+        return { released: false, reason: "instance_changed_recheck" };
+      }
+      if ((this.sessionQueueDepths.get(sessionId) ?? 0) > 1 || worker.agentActivityVersion !== version) {
+        return { released: false, reason: "activity_changed" };
+      }
+      this.stoppingSessions.add(sessionId);
+      try {
+        await worker.shutdown({ abortRunning: false });
+        this.workers.delete(sessionId);
+        await this.registry.removeInstance(worker.info.instanceId);
+        const session = await this.findSession(sessionId);
+        await this.syncSessionAfterOwnerChange({
+          ...session,
+          lastActivityAt: new Date().toISOString(),
+        });
+        await this.registry.appendEvent("worker.auto_released", {
+          sessionId,
+          instanceId: worker.info.instanceId,
+        });
+      } catch {
+        return { released: false, reason: "shutdown_failed" };
+      } finally {
+        this.stoppingSessions.delete(sessionId);
+      }
+      return { released: true };
+    });
+  }
+
+  /**
    * 检查当前进程是否持有该 session 的可用后台 worker。
    *
    * @param sessionId Pi session ID。
@@ -622,6 +801,39 @@ export class BackgroundWorkerManager {
   }
 
   /**
+   * 统一检查后台 worker 容量; 满载时只触发一次安全回收尝试并重新计数.
+   *
+   * @returns 有空余容量时正常结束.
+   * @throws {BackgroundWorkerManagerError} 回收后仍满载时抛出.
+   */
+  private async ensureBackgroundCapacity(): Promise<void> {
+    const countActive = async (): Promise<number> => {
+      const snapshot = await this.registry.readSnapshot();
+      return Object.values(snapshot.instances).filter((instance) =>
+        instance.mode === "background" && instance.state !== "stale" && instance.state !== "stopping",
+      ).length;
+    };
+    let activeCount = await countActive();
+    if (activeCount < this.maxBackgroundWorkers) {
+      return;
+    }
+    if (this.capacityReclaimer) {
+      await this.capacityReclaimer({
+        maxWorkers: this.maxBackgroundWorkers,
+        activeCount,
+      }).catch(() => undefined);
+      activeCount = await countActive();
+      if (activeCount < this.maxBackgroundWorkers) {
+        return;
+      }
+    }
+    throw new BackgroundWorkerManagerError(
+      "max_background_workers",
+      `后台 worker 数量已达到上限 ${this.maxBackgroundWorkers}。`,
+    );
+  }
+
+  /**
    * 串行执行 session 内的消息、恢复和停止操作。
    *
    * @param sessionId Pi session ID。
@@ -636,11 +848,18 @@ export class BackgroundWorkerManager {
     });
     const queued = previous.then(() => gate);
     this.sessionQueues.set(sessionId, queued);
+    this.sessionQueueDepths.set(sessionId, (this.sessionQueueDepths.get(sessionId) ?? 0) + 1);
     await previous;
     try {
       return await operation();
     } finally {
       release();
+      const remaining = (this.sessionQueueDepths.get(sessionId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sessionQueueDepths.delete(sessionId);
+      } else {
+        this.sessionQueueDepths.set(sessionId, remaining);
+      }
       if (this.sessionQueues.get(sessionId) === queued) {
         this.sessionQueues.delete(sessionId);
       }

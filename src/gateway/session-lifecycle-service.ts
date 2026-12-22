@@ -71,6 +71,7 @@ export class SessionLifecycleService {
     projectService: ProjectService;
     registry: ManagerRegistry;
     workerManager: GatewayWorkerService;
+    onSessionStopped?: (session: SessionIndexRecord) => Promise<void> | void;
   }) {}
 
   /**
@@ -389,6 +390,11 @@ export class SessionLifecycleService {
           lastActivityAt: new Date().toISOString(),
         });
     await this.clearTargetReferences(target.sessionId);
+    try {
+      await this.options.onSessionStopped?.(normalizedSession);
+    } catch {
+      // 生命周期观察回调失败不影响会话关闭结果; 下次调度扫描会重新校验.
+    }
 
     const reply = persisted
       ? `会话 ${formatLifecycleSession(normalizedSession)} 已停止并保存, 可恢复。`
