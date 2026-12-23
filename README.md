@@ -5,9 +5,29 @@
 [![node](https://img.shields.io/node/v/pi-wechat-session-hub?style=flat-square)](package.json)
 [![Pi 版本兼容性](https://github.com/yangfeng20/pi-wechat-session-hub/actions/workflows/pi-compat.yml/badge.svg)](https://github.com/yangfeng20/pi-wechat-session-hub/actions/workflows/pi-compat.yml)
 
-**离开电脑, 也能在微信里接着用 Pi.** 看测试跑到哪了, 把报错截图交给正在排查的会话, 或者审核刚写好的草稿. 任务仍由自己电脑上的 Pi 执行.
+**离开电脑, 也能在微信里接着用 Pi.** 查测试进度、发报错截图、审核草稿, 任务仍由自己电脑上的 Pi 执行.
 
-[快速开始](#快速开始) · [使用场景](#使用场景) · [命令速查](docs/guide/commands.md) · [常见问题](docs/guide/troubleshooting.md) · [更新日志](CHANGELOG.md)
+> **智能路由 · 不用记编号, 也不用来回切换会话.**
+>
+> 在微信发 `/router on`, 就可以直接说: "给刚才排查导出失败的会话回复: 先补回归测试."
+
+[快速开始](#快速开始) · [智能路由](#智能路由) · [使用场景](#使用场景) · [命令速查](docs/guide/commands.md) · [常见问题](docs/guide/troubleshooting.md) · [更新日志](CHANGELOG.md)
+
+```mermaid
+flowchart LR
+    accTitle: 微信与本机 Pi 会话的连接方式
+    accDescr: 微信通过 iLink 连接本机 Hub. Hub 可请智能路由选择目标, 再将任务交给一个前台或后台会话.
+    W(["微信"])
+    subgraph PC["你的电脑"]
+        H["Hub 网关"] <-->|选择目标| R(["智能路由 · 可选"])
+        H <-->|IPC| T["前台 Pi 终端"]
+        H <-->|RPC| B["后台 Pi 会话"]
+    end
+    W <-->|iLink| H
+    style R fill:#dcfce7,stroke:#168552,stroke-width:2px,color:#14532d
+```
+
+Hub 每次只把任务交给一个选中的会话, 不会广播给所有项目. [了解前后台如何交接](docs/guide/sessions.md#架构与会话行为)
 
 ## 快速开始
 
@@ -39,6 +59,18 @@ pi install npm:pi-wechat-session-hub
 
 收到回复就说明已经连通. 如果列表为空, 先发 `/projects` 确认项目, 再用 `/new` 在默认项目新建后台会话.
 
+## 智能路由
+
+默认是**直连模式**, 普通消息发给当前绑定的会话. 在微信发送 `/router on` 后, Hub 会结合项目、会话名称和近期对话判断你在说哪件事. 如果有多个可能的目标, 它会先请你选择.
+
+| 你在微信里说 | Hub 会怎么做 |
+| --- | --- |
+| 给刚才排查导出失败的会话回复: 先补回归测试. | 找到对应会话, 只转发 "先补回归测试." |
+| 恢复上次检查文档的会话, 继续查断链. | 恢复原会话, 沿用之前的上下文 |
+| 在 demo 项目新开一个会话, 整理本周提交. | 在已授权的项目中新建后台会话, 把任务交给它 |
+
+发 `/router status` 查看当前模式, `/router off` 回到直连. 想切换路由模型或了解它能看到哪些消息, 请看[智能路由与模型](docs/guide/router.md).
+
 ## 使用场景
 
 ### 出门后, 看一眼任务进度
@@ -53,15 +85,9 @@ pi install npm:pi-wechat-session-hub
 
 关闭 Pi 窗口后, 只要电脑开机联网、后台服务仍在运行, 就可以继续用微信. 空闲后台实例会自动释放, 历史记录保留. 用 `/sessions --state saved` 查找已保存的会话.
 
-### 两个项目同时进行, 不用来回切换
+### 把报错截图交给指定会话
 
-直连模式下, 普通消息发给当前绑定会话. 发 `/router on` 开启智能路由后, 可以直接说要找谁:
-
-> **你**: 让 #12 检查刚才那份文档里的链接, 只列出失效项.
->
-> **你**: 给修复导出问题的会话回复: 先补回归测试.
-
-目标不明确时, 按提示选编号. 也可以发一张截图并附上 "#12, 帮我看这张报错截图". 路由模型不读取图片内容, 目标模型需要支持图片. 发 `/router off` 回到直连.
+发截图时附上 "#12, 帮我看这张报错截图". 智能路由根据文字选择会话, 不读取图片内容. 目标会话的模型需要支持图片.
 
 ### 每周自动检查文档, 今天也想临时跑一次
 

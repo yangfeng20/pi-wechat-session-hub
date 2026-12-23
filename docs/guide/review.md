@@ -13,6 +13,30 @@
 
 每次收到新通知后请重新核对序号. 若任务本身需要定时启动, 可选[独立任务](../decisions/independent-tasks.md)或[原生会话计划](sessions.md). 不要对同一件事重复配置两份计划.
 
+## 修改一次后再通过
+
+```mermaid
+sequenceDiagram
+    accTitle: 修改草稿后, 只对已送达的新版做决定
+    participant S as 来源会话
+    participant H as Hub
+    participant U as 微信
+    S->>H: 提交草稿 v1
+    H-->>U: 送达 v1
+    U->>H: 修改: 补充测试结果
+    H->>S: 核对版本, 转交原始意见
+    S->>H: 提交新版 v2
+    H-->>U: 送达 v2
+    U->>H: 通过
+    alt 仍为对应的待审版本
+        H->>S: 续接原会话, 执行约定动作
+    else 版本已变或已处理
+        H-->>U: 不重复执行, 请核对最新状态
+    end
+```
+
+审核针对通知对应的版本. 不要重复发送 "通过" 来催进度. 如需确认执行结果, 请查看来源会话或实际回执.
+
 ## 在工作会话发起审核
 
 所有 Pi session 都可以调用通用审核工具:

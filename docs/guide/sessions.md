@@ -12,15 +12,25 @@
 
 ## 架构与会话行为
 
-```text
-Pi TUI A ─┐
-Pi TUI B ─┼─ Pi 原生 session JSONL 树 (Pi 管理会话分支)
-Pi RPC  ──┘
-       ▲
-       │ UI IPC / RPC
-Hub daemon / Gateway <── iLink ── 微信
-       └─ route(sessionId, instanceId) -> 一个选定 runtime
+以一条发给工作会话的普通文字消息为例. Hub 先确认目标会话, 再从已接入的前后台实例中选择一个执行. 图中的两条执行路径是二选一, 不是同时投递.
+
+```mermaid
+flowchart TD
+    accTitle: 普通微信消息如何进入 Pi 会话
+    W(["微信消息"]) -->|iLink| G["Gateway 授权与去重"]
+    G --> Q["持久化消息队列"]
+    Q --> D{"当前模式"}
+    D -->|直连| A["读取绑定会话"]
+    D -->|智能| B["选择目标, 按需确认"]
+    A --> C["核验目标并选择实例"]
+    B --> C
+    C -->|IPC| T["前台 Pi 终端"]
+    C -->|RPC| P["后台 Pi 进程"]
+    T --> S[("Pi 会话历史")]
+    P --> S
 ```
+
+同一会话的历史由 Pi 管理, 不依附于某个终端窗口. [智能路由如何确认目标](router.md) · [查看最近一轮对话](history.md)
 
 - `/wx start` 启动共享 daemon, 不绑定当前 Pi session. 关闭所有 Pi TUI 后, daemon 仍可通过微信收发消息.
 - 每条微信 route 指向一个 Pi session 和一个具体 runtime, 不向打开同一 session 的所有 Pi 进程广播. 本机 TUI 接入目标 session 后, route 可切到该 TUI; TUI 关闭后, route 优先交给同 session 的其他已接入 runtime, 否则交给后台 RPC worker.
