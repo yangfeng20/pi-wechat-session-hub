@@ -362,7 +362,10 @@ export function registerHubTools(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    currentTurnId = parseRouterTurnId(event.prompt);
+    // 新版 Pi 的自定义消息没有 prompt, 不继承上一轮路由权限.
+    currentTurnId = "prompt" in event && typeof event.prompt === "string"
+      ? parseRouterTurnId(event.prompt)
+      : undefined;
     routerTurnActive = currentTurnId !== undefined;
     if (!routerTurnActive) return;
     if (!await isRouterSession(ctx.sessionManager.getSessionId())) {
