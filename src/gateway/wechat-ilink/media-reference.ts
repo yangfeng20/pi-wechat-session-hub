@@ -2,6 +2,7 @@ import type { IlinkAttachment, IlinkMediaReference, IlinkMessageItem } from "../
 import { MAX_INBOUND_IMAGES } from "../inbound-images.ts";
 
 export const MAX_INBOUND_ATTACHMENTS = 4;
+export const DEFAULT_IMAGE_PROMPT = "请查看这张图片。";
 export const DEFAULT_ATTACHMENT_PROMPT = "请查看这条微信消息附带的内容。";
 
 const isBoundedString = (value: unknown, limit: number): value is string =>

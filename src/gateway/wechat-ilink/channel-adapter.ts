@@ -4,7 +4,7 @@ import type { GatewayInboundMessage, IlinkGetUpdatesResponse, IlinkTextMessage }
 import { GatewayAuthorizationError } from "../command-router.ts";
 import { IlinkApiClient, IlinkApiError } from "./api-client.ts";
 import { IlinkCursorStore } from "./cursor-store.ts";
-import { DEFAULT_ATTACHMENT_PROMPT, MAX_INBOUND_ATTACHMENTS, readIlinkAttachment } from "./media-reference.ts";
+import { DEFAULT_ATTACHMENT_PROMPT, DEFAULT_IMAGE_PROMPT, MAX_INBOUND_ATTACHMENTS, readIlinkAttachment } from "./media-reference.ts";
 import { MAX_INBOUND_IMAGES } from "../inbound-images.ts";
 
 /**
@@ -173,7 +173,7 @@ export class IlinkChannelAdapter extends EventEmitter {
         continue;
       }
       const prompt = text.trim() ? text : imageCount === 1 && attachments.length === 1
-        ? "请查看这张图片。" : DEFAULT_ATTACHMENT_PROMPT;
+        ? DEFAULT_IMAGE_PROMPT : DEFAULT_ATTACHMENT_PROMPT;
       const normalized: GatewayInboundMessage = {
         messageId,
         senderId: recipientId,

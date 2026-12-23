@@ -13,7 +13,7 @@ import {
   type WorkerModel,
 } from "./worker-model.ts";
 import type { WorkerState } from "../registry/types.ts";
-import { detectsTextOnlyModel, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
+import { detectsTextOnlyModel, markSkippedImages, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
 
 export interface BackgroundPiWorkerOptions {
   invocation: PiCliInvocation;
@@ -323,7 +323,7 @@ export class BackgroundPiWorker extends EventEmitter {
     try {
       const response = await this.client.request({
         type: "prompt",
-        message,
+        message: skippedImages ? markSkippedImages(message) : message,
         ...(images?.length ? { images: images.map(toPiImageContent) } : {}),
       });
       const responseData = asRecord(response.data);

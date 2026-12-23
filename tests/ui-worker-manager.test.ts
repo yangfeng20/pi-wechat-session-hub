@@ -17,6 +17,7 @@ import { BackgroundWorkerManager, BackgroundWorkerManagerError } from "../src/ru
 import { GatewayWorkerManager } from "../src/runtime/gateway-worker-manager.ts";
 import { UiWorkerManager, UiWorkerManagerError } from "../src/runtime/ui-worker-manager.ts";
 import { WorkerModelError } from "../src/runtime/worker-model.ts";
+import { InboundAttachmentService } from "../src/gateway/inbound-attachments.ts";
 import { TEST_PNG, TEST_PNG_BASE64 } from "./fixtures/test-png.ts";
 
 interface FakeUiWorker {
@@ -270,6 +271,14 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
     assert.equal(process.env.PI_WECHAT_MANAGER_LAUNCH_ID, createdLaunchId);
     assert.equal(process.env.PI_WECHAT_MANAGER_PIPE, endpoint);
 
+    const state = process as NodeJS.Process & { piWechatUiWorkerBridge?: UiWorkerExtensionBridge };
+    const original = state.piWechatUiWorkerBridge;
+    assert.ok(original);
+    // 模拟升级前仅从模块闭包读取进程出生标识的旧实现.
+    Object.defineProperty(original, "createRegistration", {
+      value: async () => ({ processBirthId: createdOwner.processBirthId }),
+    });
+    Reflect.deleteProperty(original, "processBirthId");
     const initialShutdown = firstHooks?.get("session_shutdown");
     assert.ok(initialShutdown);
     await initialShutdown({ reason: "reload" }, sessionContext);
@@ -291,8 +300,13 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
       `reload 不应再次读取已经消费的一次性 launch record; notices: ${notices.join(" | ")}`,
     );
     await reconnected.then((instanceId) => assert.equal(instanceId, createdOwner.instanceId));
+    assert.notEqual(state.piWechatUiWorkerBridge, original);
+    assert.equal(state.piWechatUiWorkerBridge?.getDiagnostics().instanceId, createdOwner.instanceId);
+    assert.equal((await registry.readSnapshot()).instances[createdOwner.instanceId].processBirthId, createdOwner.processBirthId);
+    assert.equal(Reflect.get(original, "closing"), true);
+    assert.equal(Reflect.get(original, "recoveryTimer"), undefined);
   } finally {
-    const shutdown = firstHooks?.get("session_shutdown");
+    const shutdown = (reloadHooks ?? firstHooks)?.get("session_shutdown");
     if (shutdown) {
       await Promise.resolve(shutdown({ reason: "quit" }, sessionContext)).catch(() => undefined);
     }
@@ -426,14 +440,21 @@ test("UI worker 握手、Pi 原生会话切换和微信 route 目标选择", { t
     });
     assert.equal(promptResult.state, "completed");
     assert.equal(replies[0].text, "UI fake reply: hello");
-    const imagePrompt = (allowTextFallback = false) => gatewayWorkerManager.prompt(created.sessionId, "请看图", firstOwner.instanceId, {
-      images: [{ data: TEST_PNG, mimeType: "image/png" }], allowTextFallback,
+    const service = new InboundAttachmentService(managerDirectory, async () => TEST_PNG);
+    const imagePrompt = (withVoice = false) => service.run("请看图", [
+      { kind: "image", media: { query: "probe" } },
+      ...(withVoice ? [{ kind: "voice" as const, transcript: "语音测试" }] : []),
+    ], (message, media) => {
+      assert.equal(message.match(/微信图片 × 1/gu)?.length, 1, "旧版前台收到的正文也必须包含图片标识");
+      return gatewayWorkerManager.prompt(created.sessionId, message, firstOwner.instanceId, media);
     });
-    assert.equal(await imagePrompt(), "UI fake reply: 请看图 [收到 PNG]");
+    assert.equal(await imagePrompt(), "UI fake reply: 请看图\n\n📎 [微信图片 × 1] [收到 PNG]");
     assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);
     Object.assign(workers[0].modelState.current!, { input: ["text"] });
     assert.match(await imagePrompt(), /模型不支持图片输入/);
-    assert.match(await imagePrompt(true), /仅处理了文字和其他可用附件。\n\nUI fake reply: 请看图$/);
+    const fallbackReply = await imagePrompt(true);
+    assert.match(fallbackReply, /仅处理了文字和其他可用附件。\n\nUI fake reply: 请看图\n\n📎 \[微信图片已跳过\] \[语音\]/);
+    assert.doesNotMatch(fallbackReply, /微信图片 ×/);
     assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);
 
     const switchedSessionId = "fake-ui-session-switched";

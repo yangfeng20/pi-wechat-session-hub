@@ -3,7 +3,8 @@ import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { GatewayLease } from "../registry/gateway-lease.ts";
 import type { IlinkAttachment, IlinkMediaReference, IlinkReplyContext } from "./channel-types.ts";
-import { isIlinkAttachments, isLegacyImageReferences } from "./wechat-ilink/media-reference.ts";
+import { MAX_INBOUND_IMAGES } from "./inbound-images.ts";
+import { DEFAULT_ATTACHMENT_PROMPT, DEFAULT_IMAGE_PROMPT, isIlinkAttachments, isLegacyImageReferences } from "./wechat-ilink/media-reference.ts";
 
 export type QueueItemState =
   | "queued"
@@ -23,6 +24,8 @@ export interface DurableQueueItem {
   state: QueueItemState;
   attempts: number;
   errorCode?: string;
+  mergedHashes?: string[];
+  mergedCaption?: boolean;
   replyContext?: IlinkReplyContext;
   attachments?: IlinkAttachment[];
 }
@@ -75,7 +78,40 @@ interface DedupeIndex {
   entries: Array<{ messageHash: string; completedAt: string }>;
 }
 
-type QueueEvent = EnqueueEvent | StateEvent;
+/** 合并事件与首条共用队列 ID, 压缩和失败恢复时始终作为一项. */
+type JoinEvent = Omit<EnqueueEvent, "type" | "imageRefs"> & { type: "join" };
+type QueueEvent = EnqueueEvent | StateEvent | JoinEvent;
+
+interface MergeWindow {
+  id: string;
+  scope: string;
+  deadline: number;
+  ready: Promise<void>;
+  close: () => void;
+}
+
+function matchesMessage(item: DurableQueueItem, messageId: string): boolean {
+  return item.messageId === messageId || !!item.mergedHashes?.includes(hashMessageId(messageId));
+}
+
+function joinImages(item: DurableQueueItem, part: JoinEvent): DurableQueueItem | undefined {
+  if (item.state !== "queued" || item.attempts || item.replyContext?.recipientId !== part.replyContext?.recipientId) return;
+  const images = [...(item.attachments ?? []), ...(part.attachments ?? [])];
+  if (!images.length || images.length > MAX_INBOUND_IMAGES || images.some(image => image.kind !== "image")) return;
+  const hasText = !item.attachments || item.mergedCaption === true;
+  if (hasText && !part.attachments) return;
+  if (!hasText && item.text !== DEFAULT_IMAGE_PROMPT && item.text !== DEFAULT_ATTACHMENT_PROMPT) return;
+  if (part.attachments && part.text !== DEFAULT_IMAGE_PROMPT && part.text !== DEFAULT_ATTACHMENT_PROMPT) return;
+  return {
+    ...item,
+    text: hasText ? item.text : part.attachments ? DEFAULT_ATTACHMENT_PROMPT : part.text,
+    attachments: images,
+    replyContext: part.replyContext,
+    mergedHashes: [...(item.mergedHashes ?? []), hashMessageId(part.messageId)],
+    mergedCaption: hasText || !part.attachments,
+    updatedAt: part.receivedAt,
+  };
+}
 
 /**
  * 表示 durable queue 发生容量、幂等或状态冲突。
@@ -131,6 +167,25 @@ export class DurableMessageQueue {
   private readonly waiterRoutes = new Map<string, string>();
   private readonly skippedNotices = new Map<string, DurableQueueItem[]>();
   private skippedNotifier?: SkippedNotifier;
+  private readonly windows = new Map<string, MergeWindow>();
+
+  /** 只等待当前进程中尚未认领的队尾. 重启不延长窗口, 直接恢复已落盘组合. */
+  private openWindow(routeId: string, id: string, scope: string, ms: number): void {
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    const close = () => {
+      clearTimeout(timer);
+      this.windows.delete(routeId);
+      release();
+    };
+    const timer = setTimeout(close, ms);
+    this.windows.set(routeId, { id, scope, deadline: Date.now() + ms, ready, close });
+  }
+
+  /** 即时控制命令也构成分隔, 不允许跨命令拼接. */
+  closeMergeWindow(routeId: string): void {
+    this.windows.get(routeId)?.close();
+  }
 
   /**
    * 创建 durable queue。
@@ -160,6 +215,7 @@ export class DurableMessageQueue {
     maxPending: number,
     replyContext?: IlinkReplyContext,
     attachments?: IlinkAttachment[],
+    merge?: { scope: string; ms: number },
   ): Promise<{ item: DurableQueueItem; duplicate: boolean }> {
     if (
       !routeId.trim() ||
@@ -194,7 +250,7 @@ export class DurableMessageQueue {
     return this.withWriteQueue(async () => {
       await this.lease.assertOwned();
       const items = await this.loadRoute(routeId);
-      const duplicate = [...items.values()].find((item) => item.messageId === messageId);
+      const duplicate = [...items.values()].find((item) => matchesMessage(item, messageId));
       if (duplicate) {
         if (duplicate.state === "completed") {
           await this.compactRouteUnlocked(routeId, items.values());
@@ -221,6 +277,18 @@ export class DurableMessageQueue {
           duplicate: true,
         };
       }
+      const now = new Date().toISOString();
+      const window = this.windows.get(routeId);
+      const tail = [...items.values()].at(-1);
+      if (merge && merge.ms > 0 && window && tail && window.id === tail.id && window.scope === merge.scope && Date.now() <= window.deadline) {
+        const part: JoinEvent = { type: "join", id: tail.id, messageId, text, receivedAt: now, replyContext, attachments };
+        const joined = joinImages(tail, part);
+        if (joined) {
+          await this.appendEvent(routeId, part);
+          return { item: joined, duplicate: false };
+        }
+      }
+      this.closeMergeWindow(routeId);
       const pendingCount = [...items.values()].filter((item) =>
         item.state === "queued" || item.state === "processing" || item.state === "interrupted" || item.state === "failed",
       ).length;
@@ -231,7 +299,6 @@ export class DurableMessageQueue {
         );
       }
 
-      const now = new Date().toISOString();
       const event: EnqueueEvent = {
         type: "enqueue",
         id: randomUUID(),
@@ -242,6 +309,7 @@ export class DurableMessageQueue {
         ...(attachments ? { attachments } : {}),
       };
       await this.appendEvent(routeId, event);
+      if (merge && merge.ms > 0) this.openWindow(routeId, event.id, merge.scope, merge.ms);
       return {
         item: {
           ...event,
@@ -278,7 +346,7 @@ export class DurableMessageQueue {
     return this.withWriteQueue(async () => {
       await this.lease.assertOwned();
       const items = await this.loadRoute(routeId);
-      if ([...items.values()].some((item) => item.messageId === messageId)) {
+      if ([...items.values()].some((item) => matchesMessage(item, messageId))) {
         return { duplicate: true };
       }
       const index = await this.readDedupeIndex(routeId);
@@ -423,7 +491,7 @@ export class DurableMessageQueue {
    * @returns 已声明项、空队列或刚被跳过的项。
    */
   async claimNext(routeId: string): Promise<QueueClaimResult> {
-    return this.withWriteQueue(async () => {
+    const result = await this.withWriteQueue<QueueClaimResult | { kind: "waiting"; ready: Promise<void> }>(async () => {
       await this.lease.assertOwned();
       const items = [...(await this.loadRoute(routeId)).values()];
       const firstUnfinished = items.find((item) =>
@@ -444,11 +512,17 @@ export class DurableMessageQueue {
         return { kind: "skipped", item: skipped };
       }
 
+      const window = this.windows.get(routeId);
+      if (window?.id === firstUnfinished.id) return { kind: "waiting", ready: window.ready };
       const claimed = await this.writeState(routeId, firstUnfinished, "processing", {
         attempts: firstUnfinished.attempts + 1,
       });
       return { kind: "claimed", item: claimed };
     });
+    if (result.kind !== "waiting") return result;
+    // 在写锁外等待, 不阻塞同一批次的后续图片入队.
+    await result.ready;
+    return this.claimNext(routeId);
   }
 
   /**
@@ -788,12 +862,10 @@ export class DurableMessageQueue {
     const dedupeIndex = await this.readDedupeIndex(routeId);
     const recent = new Map(dedupeIndex.entries.map((entry) => [entry.messageHash, entry]));
     for (const item of completedItems) {
-      const messageHash = hashMessageId(item.messageId);
-      recent.delete(messageHash);
-      recent.set(messageHash, {
-        messageHash,
-        completedAt: item.updatedAt,
-      });
+      for (const messageHash of [hashMessageId(item.messageId), ...(item.mergedHashes ?? [])]) {
+        recent.delete(messageHash);
+        recent.set(messageHash, { messageHash, completedAt: item.updatedAt });
+      }
     }
     await this.writeDedupeIndexUnlocked(routeId, {
       schemaVersion: 1,
@@ -1012,6 +1084,18 @@ export class DurableMessageQueue {
         event = JSON.parse(line) as QueueEvent;
       } catch {
         throw new QueueCorruptionError("route queue JSONL 有损坏记录, 已拒绝继续处理。");
+      }
+      if (event.type === "join") {
+        const head = items.get(event.id);
+        if (!head || typeof event.messageId !== "string" || !event.messageId.trim() ||
+            typeof event.text !== "string" || !event.text.trim() || typeof event.receivedAt !== "string" ||
+            (event.attachments !== undefined && !isIlinkAttachments(event.attachments)) || matchesMessage(head, event.messageId)) {
+          throw new QueueCorruptionError("图文合并记录无效.");
+        }
+        const joined = joinImages(head, event);
+        if (!joined) throw new QueueCorruptionError("图文合并顺序或附件数量无效.");
+        items.set(event.id, joined);
+        continue;
       }
       if (event.type !== "enqueue" && event.type !== "state") {
         throw new QueueCorruptionError("route queue 包含未知事件类型。");

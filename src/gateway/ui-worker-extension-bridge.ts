@@ -25,7 +25,7 @@ import {
   modelErrorFromText,
   type WorkerModel,
 } from "../runtime/worker-model.ts";
-import { detectsTextOnlyModel, IMAGES_SKIPPED_NOTICE, readStagedUiImages, TEXT_ONLY_MODEL_NOTICE, toPiImageContent } from "./inbound-images.ts";
+import { detectsTextOnlyModel, markSkippedImages, IMAGES_SKIPPED_NOTICE, readStagedUiImages, TEXT_ONLY_MODEL_NOTICE, toPiImageContent } from "./inbound-images.ts";
 
 interface PendingUiPrompt {
   expectedText: string;
@@ -86,6 +86,7 @@ export class UiWorkerExtensionBridge {
   private readonly idleWaiters = new Set<() => void>();
   private readonly launchId: string;
   private readonly instanceId: string;
+  private readonly processBirthId: string;
   private readonly managerDirectory: string;
   private readonly launchRecord?: UiWorkerLaunchRecord;
   private statusSink?: UiWorkerStatusSink;
@@ -101,14 +102,40 @@ export class UiWorkerExtensionBridge {
     launchRecord: UiWorkerLaunchRecord | undefined,
     private readonly projectService: ProjectService,
     managerDirectory?: string,
+    identity?: Pick<UiWorkerRegistration, "launchId" | "instanceId" | "processBirthId">,
   ) {
     this.launchRecord = launchRecord;
     this.managerDirectory = launchRecord?.managerDirectory ?? managerDirectory ?? "";
     if (!this.managerDirectory) {
       throw new UiWorkerIpcError("handshake_rejected", "普通 Pi TUI bridge 缺少 Hub manager directory。 ");
     }
-    this.launchId = launchRecord?.launchId ?? randomUUID();
-    this.instanceId = launchRecord?.instanceId ?? randomUUID();
+    this.launchId = identity?.launchId ?? launchRecord?.launchId ?? randomUUID();
+    this.instanceId = identity?.instanceId ?? launchRecord?.instanceId ?? randomUUID();
+    this.processBirthId = identity?.processBirthId ?? PROCESS_BIRTH_ID;
+  }
+
+  /** 重载只交接原身份和已消费的启动凭据, 不复用旧原型、回调或重连定时器. */
+  static async replaceOnReload(previous: UiWorkerExtensionBridge, projectService: ProjectService,
+    managerDirectory: string, context: ExtensionContext): Promise<UiWorkerExtensionBridge> {
+    if (!samePath(previous.managerDirectory, managerDirectory)) {
+      throw new UiWorkerIpcError("handshake_rejected", "重载前后的 Hub 目录不一致, 已拒绝接管.");
+    }
+    previous.setStatusSink(undefined);
+    previous.closing = true;
+    previous.clearTimers();
+    const client = previous.client;
+    previous.client = undefined;
+    client?.close();
+    await previous.connectionTask;
+    // 旧版本的进程出生标识只存在于模块闭包. 由旧注册逻辑取回原值, 避免时间取整差异导致握手失败.
+    const birth = previous.processBirthId ?? previous.registration?.processBirthId ??
+      (await previous.createRegistration(context, false)).processBirthId;
+    const next = new UiWorkerExtensionBridge(previous.launchRecord, projectService, managerDirectory, {
+      launchId: previous.launchId, instanceId: previous.instanceId, processBirthId: birth,
+    });
+    next.initialSessionId = previous.initialSessionId;
+    next.lastAgentActivityAtMs = previous.lastAgentActivityAtMs;
+    return next;
   }
 
   /**
@@ -364,7 +391,7 @@ export class UiWorkerExtensionBridge {
       launchId: this.launchId,
       instanceId: this.instanceId,
       pid: process.pid,
-      processBirthId: PROCESS_BIRTH_ID,
+      processBirthId: this.processBirthId,
       sessionId,
       sessionFile,
       cwd,
@@ -506,9 +533,9 @@ export class UiWorkerExtensionBridge {
     }
     const pi = this.pi;
     const context = this.context;
-    const text = params.message;
-    let content: Parameters<ExtensionAPI["sendUserMessage"]>[0] = text;
     const skippedImages = withImages && detectsTextOnlyModel(context.model);
+    const text = skippedImages ? markSkippedImages(params.message) : params.message;
+    let content: Parameters<ExtensionAPI["sendUserMessage"]>[0] = text;
     if (skippedImages && params.allowTextFallback !== true) return { reply: TEXT_ONLY_MODEL_NOTICE };
     if (withImages && !skippedImages) {
       const sessionId = context.sessionManager.getSessionId();
@@ -962,10 +989,6 @@ export function registerUiWorkerBridgeHooks(
       }
       bridge = undefined;
     }
-    // launch record 首次注册后会被消费, reload 时仅移除旧 UI 回调并保留进程级 bridge。
-    if (event.reason === "reload" && bridge) {
-      bridge.setStatusSink(undefined);
-    }
     statusContext = sessionContext;
     sessionContext.ui.setStatus(statusKey, undefined);
     installHubFooter(sessionContext, statusKey);
@@ -973,6 +996,15 @@ export function registerUiWorkerBridgeHooks(
     if (configuredManagerDirectory && !samePath(configuredManagerDirectory, managerDirectory)) {
       sessionContext.ui.notify("UI worker managerDirectory 与当前 Pi agent 配置不一致, 已拒绝注册。", "error");
       return;
+    }
+    if (event.reason === "reload" && bridge) {
+      try {
+        bridge = await UiWorkerExtensionBridge.replaceOnReload(bridge, projectService, managerDirectory, sessionContext);
+        bridgeProcess.piWechatUiWorkerBridge = bridge;
+      } catch {
+        sessionContext.ui.notify("微信连接重载失败, 请确认项目和 Hub 目录后重新打开 Pi 会话.", "error");
+        return;
+      }
     }
     if (!bridge) {
       const launchId = process.env.PI_WECHAT_MANAGER_LAUNCH_ID;

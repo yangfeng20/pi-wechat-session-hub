@@ -8,6 +8,7 @@ export type WechatManagerCommand =
   | { action: "stop" }
   | { action: "restart" }
   | { action: "status" }
+  | { action: "attachments" }
   | { action: "autostart"; enabled: boolean }
   | { action: "projects"; command: ProjectCommand }
   | { action: "roots"; operation: "list" | "add-current" | "add"; path?: string };
@@ -21,6 +22,7 @@ export interface WechatManagerCommandCompletion {
 const COMMAND_COMPLETIONS: WechatManagerCommandCompletion[] = [
   { value: "login", label: "login", description: "使用微信扫码授权" },
   { value: "start", label: "start", description: "启动后台微信连接" },
+  { value: "attachments", label: "attachments", description: "回看当前会话分支的图片" },
   { value: "status", label: "status", description: "查看连接和会话状态" },
   { value: "stop", label: "stop", description: "确认后停止后台连接" },
   { value: "restart", label: "restart", description: "重启后台连接" },
@@ -93,6 +95,7 @@ export function parseWechatManagerCommand(args: string): WechatManagerCommand {
       case "stop":
       case "restart":
       case "status":
+      case "attachments":
       case "help":
         return { action: tokens[0] };
       case "roots":
@@ -140,4 +143,4 @@ export function getWechatManagerCommandCompletions(
 }
 
 const COMMAND_USAGE =
-  "用法: /wx [login|start|stop|restart|status|projects|roots|autostart on|autostart off|help]";
+  "用法: /wx [login|start|stop|restart|status|attachments|projects|roots|autostart on|autostart off|help]";

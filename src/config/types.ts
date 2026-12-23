@@ -17,6 +17,7 @@ export interface RuntimeConfiguration {
   staleAfterMs: number;
   maxBackgroundWorkers: number;
   maxQueuePerSession: number;
+  imageMergeWindowMs: number;
   scheduleWakeLeadMs: number;
   backgroundIdleReleaseMs: number;
   [key: string]: unknown;

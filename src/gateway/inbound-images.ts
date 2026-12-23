@@ -26,6 +26,20 @@ export function detectsTextOnlyModel(model: unknown): boolean {
   return Array.isArray(model.input) && !model.input.includes("image");
 }
 
+/** 文本模型只接收混合附件中的文字和文件, 不将跳过的图片误标为可回看. */
+export function markSkippedImages(text: string): string {
+  return text.replace(/📎 \[微信图片 × \d+\](?= \[)/u, "📎 [微信图片已跳过]");
+}
+
+/** Pi 终端只显示用户文字. 在准备视觉输入时附加可回看的标识. */
+export function markWechatImages(text: string, count: number): string {
+  if (!count) return text;
+  const marker = `📎 [微信图片 × ${count}]`;
+  const boundary = text.lastIndexOf("\n\n📎 [微信附件]");
+  return boundary < 0 ? `${text}\n\n${marker}` : text.slice(0, boundary) +
+    "\n\n" + marker + text.slice(boundary + "\n\n📎 [微信附件]".length);
+}
+
 export function toPiImageContent(image: InboundImage) {
   return { type: "image" as const, data: image.data.toString("base64"), mimeType: image.mimeType };
 }

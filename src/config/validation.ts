@@ -324,6 +324,10 @@ function validateRuntime(value: unknown): RuntimeConfiguration {
       throw new ConfigurationValidationError(`runtime.${field} 必须是正整数。`);
     }
   }
+  const windowMs = runtime.imageMergeWindowMs;
+  if (typeof windowMs !== "number" || !Number.isInteger(windowMs) || windowMs < 0 || windowMs > 3000) {
+    throw new ConfigurationValidationError("runtime.imageMergeWindowMs 必须是 0 到 3000 的整数, 0 表示关闭图文合并.");
+  }
   const staleAfterMs = runtime.staleAfterMs as number;
   const heartbeatIntervalMs = runtime.heartbeatIntervalMs as number;
   if (staleAfterMs <= heartbeatIntervalMs) {

@@ -8,6 +8,8 @@ import type { GatewayInboundMessage, IlinkAttachment, IlinkReplyContext } from "
 import type { InboundAttachmentService } from "./inbound-attachments.ts";
 import { ProjectService, ProjectServiceError } from "../projects/project-service.ts";
 import { parseProjectCommand, ProjectCommandParseError } from "../commands/project-command-parser.ts";
+import { DEFAULT_ATTACHMENT_PROMPT, DEFAULT_IMAGE_PROMPT } from "./wechat-ilink/media-reference.ts";
+import { classifyModelMessage } from "../router/model-intent.ts";
 import { parseGatewayCommand, GatewayCommandParseError } from "./command-parser.ts";
 import {
   DurableMessageQueue,
@@ -287,6 +289,7 @@ export class GatewayCommandRouter {
    * @throws {GatewayAuthorizationError} sender 未授权时抛出。
    */
   async acceptInbound(message: InboundGatewayMessage): Promise<GatewayReceiveResult> {
+    const inboundAt = new Date().toISOString();
     await this.lease.assertOwned();
     const { config } = await this.configStore.load();
     this.assertAuthorized(message.senderId, config);
@@ -307,6 +310,7 @@ export class GatewayCommandRouter {
     if (!this.replySink) {
       throw new Error("异步 Gateway 入站处理必须配置 replySink。");
     }
+    if (message.text.trimStart().startsWith("/")) this.queue.closeMergeWindow(message.senderId);
 
     let command;
     try {
@@ -340,6 +344,9 @@ export class GatewayCommandRouter {
       return this.renewNotificationChannel(routeId, message, config);
     }
 
+    const merge = command.kind === "prompt"
+      ? await this.imageMergeOptions(message, config.runtime.imageMergeWindowMs)
+      : undefined;
     const enqueued = await this.queue.enqueue(
       routeId,
       message.messageId,
@@ -347,12 +354,46 @@ export class GatewayCommandRouter {
       config.runtime.maxQueuePerSession,
       message.replyContext,
       command.kind === "prompt" ? message.attachments : undefined,
+      merge,
     );
+    if (command.kind === "prompt") {
+      const { item, duplicate } = enqueued;
+      // 不等待审计落盘, 免得同批后续图片被日志写入阻塞. 不记录原始 ID、正文或附件引用.
+      void this.registry.appendEvent("wechat.inbound", {
+        inboundAt,
+        ...(duplicate ? {} : { queueId: item.id, firstQueuedAt: item.receivedAt }),
+        imageCount: message.attachments?.filter(part => part.kind === "image").length ?? 0,
+        windowMs: config.runtime.imageMergeWindowMs,
+        eligible: !!merge,
+        outcome: duplicate ? "duplicate" : item.mergedHashes?.length ? "merged" : merge ? "waiting" : "separate",
+      }).catch(() => undefined);
+    }
     this.queue.drainPending(routeId, this.createProcessor(routeId, config));
     return {
       messageId: message.messageId,
       state: enqueued.item.state,
       duplicate: enqueued.duplicate,
+    };
+  }
+
+  /** 只有独立文字、纯图片参与合并. 不能把审核意见或路由选择变成附件任务. */
+  private async imageMergeOptions(message: InboundGatewayMessage, ms: number) {
+    if (!ms) return;
+    const { attachments, text } = message;
+    if (attachments?.length) {
+      if (attachments.some(part => part.kind !== "image") ||
+          (text !== DEFAULT_IMAGE_PROMPT && text !== DEFAULT_ATTACHMENT_PROMPT)) return;
+    } else if (reviewSelector(text) !== undefined || /^(?:选|选择|第)?\s*#?\d+\s*(?:个|项|号)?[。!！]?$/u.test(text.trim())) {
+      return;
+    }
+    const { routes, router } = await this.registry.readSnapshot();
+    const route = routes[message.senderId];
+    if (router.mode === "smart" && !attachments?.length &&
+        (classifyModelMessage(text).kind !== "none" || (await this.reviewService?.listPending())?.length)) return;
+    return {
+      ms,
+      scope: JSON.stringify([route?.sessionId, route?.workerInstanceId, route?.generation,
+        router.mode, router.routerSessionId, router.defaultTargetSessionId]),
     };
   }
 
@@ -1362,6 +1403,14 @@ export class GatewayCommandRouter {
     item: DurableQueueItem,
     config: ManagerConfiguration,
   ): Promise<string> {
+    if (!item.text.trimStart().startsWith("/")) {
+      void this.registry.appendEvent("wechat.dequeued", {
+        queueId: item.id, dequeuedAt: new Date().toISOString(),
+        parts: 1 + (item.mergedHashes?.length ?? 0),
+        imageCount: item.attachments?.filter(part => part.kind === "image").length ?? 0,
+        waitMs: Math.max(0, Date.now() - Date.parse(item.receivedAt)),
+      }).catch(() => undefined);
+    }
     await this.history?.received(routeId, item.text, item.messageId, item.receivedAt).catch(() => undefined);
     const selector = item.attachments?.length ? reviewSelector(item.text) : undefined;
     if (selector !== undefined && (!selector || /^\d+$/u.test(selector) ||

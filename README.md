@@ -9,6 +9,8 @@ Pi WeChat Session Hub 是一个 Pi 扩展, 用微信管理本机多个 Pi 会话
 
 关闭所有 Pi TUI 后, 后台服务仍可通过微信收发消息; 在 Pi TUI 中用 `/resume` 恢复受管会话时, 会自动完成前后台 owner 交接, 微信消息随即进入可见终端.
 
+**从 0.1.x 升级到 0.2.0:** 先等待在途任务结束. 更新后在各前台会话执行 `/reload`, 再执行一次 `/wx restart` 和 `/wx status`. 无需重新扫码. 回退前请先排空队列, 旧版不识别图文合并事件. 详见 [更新日志](CHANGELOG.md).
+
 ## 目录
 
 - [特性](#特性)
@@ -75,13 +77,13 @@ Pi 会从 npm 或 git 拉取包并自动安装依赖, 扩展注册到用户级�
 pi install npm:pi-wechat-session-hub
 
 # 固定版本, 避免升级带来的行为差异
-pi install npm:pi-wechat-session-hub@0.1.2
+pi install npm:pi-wechat-session-hub@0.2.0
 
 # 从 GitHub 安装, 跟随默认分支, 适合追最新提交
 pi install git:github.com/yangfeng20/pi-wechat-session-hub
 
 # 固定到 tag 或 commit
-pi install git:github.com/yangfeng20/pi-wechat-session-hub@v0.1.2
+pi install git:github.com/yangfeng20/pi-wechat-session-hub@v0.2.0
 ```
 
 安装后:
@@ -244,6 +246,12 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 
 ## 接收微信附件
 
+图片标识由 Gateway 在投递前生成. 修改 Gateway 代码后执行 `/wx restart`, 前台更新扩展用 `/reload`, 无需关闭会话. 排查图文拆分时查 `events.jsonl` 的 `wechat.inbound` 和 `wechat.dequeued`: 同一队列项的 `queueId` 相同, 可核对入站时间、合并结果和开始处理时间. 这里的入站时间是 Hub 收到消息的时间, 不是微信客户端发送时间.
+
+Pi 终端里的新图文消息会显示 `📎 [微信图片 × 1]` 等标识. 在本机输入 `/wx attachments` 按时间和正文选择图片, 使用系统看图程序打开. 只读取当前会话分支保存的用户图片, 包括旧消息和本地粘贴图片, 不重新下载或调用模型. 预览临时副本在 5 分钟后或正常关闭会话时尝试清理. 历史图片以 Pi 保存的版本为准, 可能经过压缩. 普通文件、视频和语音不额外存档.
+
+微信可能把同一次发送拆成多条消息. Hub 默认从首条入队起等待 1500ms, 将同一对话、同一会话绑定下相邻的 1 条文字和最多 3 张图片合并为一次请求. 支持图片先到、纯多图, 不拼接两段文字. 超过时间窗口、已有图文混排、非图片附件、命令和审核回复分开处理. 快速发送的无关文字与图片也可能被合并, 可以将 `runtime.imageMergeWindowMs` 设为 0 关闭, 或配置为 1-3000 毫秒.
+
 - 直连模式直接交给绑定会话. 智能路由只向路由模型提供本条文字和附件类型, 不提供下载地址、原始文件名、转写或附件内容. 确认工作会话后才下载.
 - 智能路由下可以直接说目标会话和任务. 如果没有明确的 #会话索引, 模型选好目标后仍需回复序号或 #索引确认. 待选记录在本地私有文件中暂存附件引用, 10 分钟失效, 完成或过期后的下一次更新清除. 请勿把附件和管理命令、审核决定混发.
 
@@ -327,7 +335,7 @@ node "<包目录>/scripts/wx-notify.mjs" "CI 失败" "main 分支测试挂了" -
 
 | 你发送 | Hub 行为 |
 |---|---|
-| `继续排查短链问题` | 路由会话提交 #12 的内部会话 ID 后, Hub 把**这条原文**投给 #12, 只投一次 |
+| `继续排查短链问题` | 路由会话提交 #12 的内部会话 ID 后, Hub 把路由 AI 确定的正文投给 #12, 只投一次 |
 | `交给 #12 处理这个问题` | 路由 AI 提交目标和正文, 目标与明确索引冲突时不投递 |
 | `刚才搞路由的那个, 提交一下` | AI 判断任务, 工作会话只收到“提交一下” |
 | `短链免登那个任务。回复ok吧。` | AI 选择短链免登会话, 发送 `ok`, 不转述为工单回复任务 |
@@ -509,6 +517,7 @@ Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册
     "maxBackgroundWorkers": 4,
     "maxQueuePerSession": 20,
     "scheduleWakeLeadMs": 120000,
+    "imageMergeWindowMs": 1500,
     "backgroundIdleReleaseMs": 1800000
   },
   "routing": {

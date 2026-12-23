@@ -487,6 +487,10 @@ test("Gateway runtime 端到端接收四类附件，保留语音转写并清理�
   const repliesSent = new Promise<void>((resolveSent) => {
     resolveReplies = resolveSent;
   });
+  // 此用例验证每条独立回复和附件部分失败, 显式覆盖关闭窗口的兼容模式.
+  await fixture.configStore.update(config => ({
+    ...config, runtime: { ...config.runtime, imageMergeWindowMs: 0 },
+  }));
   const cdnRequests: string[] = [];
   const cdnKey = Buffer.alloc(16, 31);
   const cdnMedia = (id: string) => ({ encrypt_query_param: id, aes_key: cdnKey.toString("base64") });
@@ -607,11 +611,11 @@ test("Gateway runtime 端到端接收四类附件，保留语音转写并清理�
     assert.equal(sentMessages[1].context_token, "runtime-context-prompt");
     assert.match(sentMessages[1].item_list[0].text_item.text, /测试回复: 请检查 E2E 路由/);
     assert.equal(sentMessages[2].context_token, "runtime-context-102");
-    assert.match(sentMessages[2].item_list[0].text_item.text, /请查看这张图片。 \[收到 1 张 PNG\]/);
+    assert.match(sentMessages[2].item_list[0].text_item.text, /请查看这张图片。\n\n📎 \[微信图片 × 1\] \[收到 1 张 PNG\]/);
     assert.equal(sentMessages[3].context_token, "runtime-context-103");
     assert.match(sentMessages[3].item_list[0].text_item.text, /微信图片无法读取/);
     assert.equal(sentMessages[4].context_token, "runtime-context-104");
-    assert.match(sentMessages[4].item_list[0].text_item.text, /请看这个截图 \[收到 1 张 PNG\].*file:mixed\.log:attachment-2\.log:test-file/);
+    assert.match(sentMessages[4].item_list[0].text_item.text, /请看这个截图\n\n📎 \[微信图片 × 1\] \[文件: mixed\.log\] \[收到 1 张 PNG\].*file:mixed\.log:attachment-2\.log:test-file/);
     assert.equal(sentMessages[5].context_token, "runtime-context-106");
     const attachmentReply = sentMessages[5].item_list[0].text_item.text;
     assert.match(attachmentReply, /部分微信附件未能下载.*语音 4/);

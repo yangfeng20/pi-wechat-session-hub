@@ -31,14 +31,17 @@ import { ProjectService, ProjectServiceError } from "../src/projects/project-ser
 import { registerWechatNotifyTool } from "../src/commands/wechat-notify-tool.ts";
 import { registerHubTools } from "../src/commands/hub-tools.ts";
 
+import { clearSessionPreviews, showSessionImages } from "../src/commands/session-images.ts";
+
 const HELP_TEXT = [
   "Pi 微信会话枢纽命令:",
-  "/wx [login|start|stop|restart|status|projects|roots|autostart on|autostart off|help] - 管理 Hub",
+  "/wx [login|start|stop|restart|status|attachments|projects|roots|autostart on|autostart off|help] - 管理 Hub",
   "/wx projects [add <alias> --name <名称> --path <绝对路径>|remove <alias>|default <alias>] - 管理项目",
   "/wx roots [list|add-current|add <绝对路径>] - 管理本机授权根目录",
   "  login - 使用独立二维码授权 Pi Hub",
   "  start - 启动后台连接; 首次启动时授权当前 session 目录",
   "  status - 查看连接、项目和授权根目录状态",
+  "  /wx attachments - 在本机选择并打开当前分支的历史图片",
   "  roots add-current - 授权当前目录及其子目录并接入当前会话",
   "  help - 查看命令说明",
   "  可见 UI 模式需要 Windows Terminal; 当前系统不支持或找不到 wt.exe 时会阻塞并在提示中说明原因.",
@@ -303,6 +306,7 @@ export default function registerWechatSessionHub(pi: ExtensionAPI): void {
     void syncWindowsLogonAutoStartIfEnabled(store);
   });
   // 随包注册 wx_notify 工具: 任何安装本包的 Pi 会话都能直接发微信通知。
+  pi.on("session_shutdown", clearSessionPreviews);
   registerWechatNotifyTool(pi);
   registerHubTools(pi);
   const handleWechatManagerCommand = async (
@@ -320,6 +324,7 @@ export default function registerWechatSessionHub(pi: ExtensionAPI): void {
           "login | 微信扫码授权",
           "start | 启动后台连接",
           "status | 查看连接状态",
+          "attachments | 回看当前会话图片",
           "projects | 查看已识别项目",
           "roots | 查看授权根目录",
           "stop | 确认后停止连接",
@@ -337,6 +342,10 @@ export default function registerWechatSessionHub(pi: ExtensionAPI): void {
       const command = parseWechatManagerCommand(commandArguments);
       if (command.action === "help") {
         ctx.ui.notify(HELP_TEXT, "info");
+        return;
+      }
+      if (command.action === "attachments") {
+        await showSessionImages(ctx);
         return;
       }
       if (command.action === "projects") {

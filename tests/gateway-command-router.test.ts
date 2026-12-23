@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,8 @@ import type { SessionIndexRecord } from "../src/registry/types.ts";
 import { BackgroundWorkerManager } from "../src/runtime/background-worker-manager.ts";
 import type { GatewayWorkerService } from "../src/runtime/gateway-worker-manager.ts";
 import { DurableMessageQueue } from "../src/gateway/durable-message-queue.ts";
+import { InboundAttachmentService } from "../src/gateway/inbound-attachments.ts";
+import { TEST_PNG } from "./fixtures/test-png.ts";
 import type { IlinkReplyContext } from "../src/gateway/channel-types.ts";
 import { ReviewService } from "../src/review/service.ts";
 import { ReviewStore } from "../src/review/store.ts";
@@ -73,6 +75,7 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
     registry,
     queue,
     lease,
+    attachmentService: new InboundAttachmentService(managerDirectory, async () => TEST_PNG),
     replySink: async (routeId, messageId, text, replyContext) => {
       sentReplies.push({ routeId, messageId, text, replyContext });
     },
@@ -114,6 +117,31 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
     assert.equal(duplicate.duplicate, true);
     assert.equal(sentReplies.length, 2);
 
+    const photo = { senderId: "wx-user-1", messageId: "image", text: "请查看这张图片。",
+      attachments: [{ kind: "image" as const, media: { query: "probe" } }] };
+    await router.acceptInbound({ senderId: "wx-user-1", messageId: "caption", text: "这个呢" });
+    // 复现原先超过 800ms 的拆包间隔.
+    await new Promise(resolve => setTimeout(resolve, 1087));
+    await router.acceptInbound(photo);
+    await queue.waitForIdle();
+    assert.equal(sentReplies.length, 3);
+    assert.match(sentReplies.at(-1)!.text, /这个呢\n\n📎 \[微信图片 × 1\] \[收到 1 张 PNG\]/u);
+    assert.equal((await router.acceptInbound(photo)).duplicate, true);
+    await queue.waitForIdle();
+    assert.equal(sentReplies.length, 3);
+    // 审计异步写入, 用同一 registry 写队列中的快照读取等待先前事件落盘.
+    await registry.readSnapshot();
+    const audits = (await readFile(join(managerDirectory, "events.jsonl"), "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line)).filter(event => event.type.startsWith("wechat."));
+    const inbound = audits.filter(event => event.type === "wechat.inbound").map(event => event.data);
+    assert.deepEqual(inbound.map(row => row.outcome), ["waiting", "merged", "duplicate"]);
+    assert.equal(inbound[0].windowMs, 1500);
+    assert.equal(inbound[1].queueId, inbound[0].queueId);
+    assert.ok(Date.parse(inbound[1].inboundAt) - Date.parse(inbound[0].inboundAt) >= 1000);
+    const processed = audits.find(event => event.type === "wechat.dequeued" && event.data.queueId === inbound[0].queueId);
+    assert.equal(processed.data.parts, 2);
+    assert.equal(processed.data.imageCount, 1);
+    assert.doesNotMatch(JSON.stringify(audits), /这个呢|wx-user-1|caption|probe|context-token/);
     await queue.enqueue("wx-user-1", "wx-failed-1", "重试这条普通 prompt", 20);
     const failedClaim = await queue.claimNext("wx-user-1");
     assert.equal(failedClaim.kind, "claimed");

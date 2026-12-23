@@ -1,6 +1,6 @@
 {
   "name": "pi-wechat-session-hub",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "通过微信管理本机多个 Pi 会话的 Pi 扩展。",
   "keywords": [
     "pi-package",
@@ -29,7 +29,8 @@
     "extensions/",
     "src/",
     "scripts/",
-    "docs/",
+    "docs/decisions/",
+    "docs/implementation-spec.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
