@@ -1427,8 +1427,14 @@ test("/sessions 输出使用 markdown 块级结构, 避免单换行被渲染器�
   }
 });
 
-test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误", async () => {
+test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误", async (t) => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-watch-"));
+  const previousRoot = process.env.PI_SUBAGENTS_TEMP_ROOT;
+  process.env.PI_SUBAGENTS_TEMP_ROOT = temporaryDirectory;
+  t.after(() => {
+    if (previousRoot === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+    else process.env.PI_SUBAGENTS_TEMP_ROOT = previousRoot;
+  });
   const projectRoot = join(temporaryDirectory, "projects");
   const projectPath = join(projectRoot, "demo");
   await mkdir(projectPath, { recursive: true });
@@ -1552,7 +1558,8 @@ test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误
     assert.match(watchText, /总览/);
     // 默认视图只展示「打开着」的会话(有 worker)与异常会话, 历史空会话不出现。
     assert.match(watchText, /打开 2 个（共 3）/);
-    assert.match(watchText, /最后提问/);
+    assert.match(watchText, /最后提问 \| 标题 \/ 项目/);
+    assert.match(watchText, /运行会话 · 演示项目/);
     // 「最后提问」列展示用户最后一句话, 比会话标题更能帮助回忆上下文。
     assert.match(watchText, /检查额度/);
     assert.match(watchText, /\(暂无提问\)/);
@@ -1573,6 +1580,43 @@ test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误
     // --all 展开全部会话, 页面级提示不再出现。
     assert.match(replies.at(-1) ?? "", /3 个会话/);
     assert.doesNotMatch(replies.at(-1) ?? "", /查看全部/);
+
+    const saveRun = async (id: string, fields: Record<string, unknown>) => {
+      const folder = join(temporaryDirectory, "async-subagent-runs", id);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "status.json"), JSON.stringify({
+        pid: process.pid, state: "running", sessionId: runningFile, ...fields,
+      }));
+    };
+    await Promise.all([
+      saveRun("workflow", { mode: "workflow", steps: [{ status: "running", runId: "child" }] }),
+      saveRun("child", { mode: "single" }),
+      saveRun("parallel", { sessionId: runningSession.sessionId, mode: "parallel",
+        steps: ["running", "completed", "running", "queued"].map(status => ({ status })) }),
+      saveRun("finished", { state: "complete" }),
+      saveRun("other", { sessionId: "another-session" }),
+      saveRun("invalid", { pid: -1 }),
+      saveRun("error", { sessionId: errorFile }),
+    ]);
+    await writeFile(runningFile, JSON.stringify({ type: "message", message: {
+      role: "user", content: "[HUB_ROUTING_TURN:abc]\n\n[HUB_ROUTING_CONTEXT]\n内部摘要\n\n初步意图: route\n\n原始用户消息: 继续检查",
+    } }) + "\n");
+    await router.receive({ messageId: "watch-both", senderId: "wx-watch-route", text: "/watch" });
+    assert.match(replies.at(-1) ?? "", /继续检查 .*🟢 运行中 \(\+3\)/);
+    assert.doesNotMatch(replies.at(-1) ?? "", /HUB_ROUTING|内部摘要|子代理运行中/);
+    const instance = (await registry.readSnapshot()).instances["watch-running"];
+    await registry.upsertInstance({ ...instance, state: "idle" });
+    await router.receive({ messageId: "watch-agents", senderId: "wx-watch-route", text: "/watch --all" });
+    const agents = replies.at(-1) ?? "";
+    assert.match(agents, /1 子代理运行中/);
+    assert.match(agents, /🟣 子代理运行中 ×3/);
+    assert.match(agents, /🔴 错误/);
+    assert.doesNotMatch(agents.split("\n")[0], /\d 空闲/);
+    await saveRun("child", { state: "complete" });
+    await saveRun("parallel", { state: "failed" });
+    await router.receive({ messageId: "watch-done", senderId: "wx-watch-route", text: "/watch" });
+    assert.match(replies.at(-1) ?? "", /1 空闲/);
+    assert.doesNotMatch(replies.at(-1) ?? "", /子代理运行中/);
 
     const lastResult = await router.receive({
       messageId: "last-error",

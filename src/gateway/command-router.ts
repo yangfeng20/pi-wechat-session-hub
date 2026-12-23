@@ -40,11 +40,13 @@ import {
   formatHealthState,
   formatRelativeAge,
   readLastUserQuestion,
+  watchUserText,
   readLatestFailure,
   classifyFailure,
   type SessionHealth,
   type TurnFailure,
 } from "./turn-health.ts";
+import { readSubagentCounts } from "./watch-subagents.ts";
 
 export type InboundGatewayMessage = GatewayInboundMessage;
 
@@ -955,13 +957,14 @@ export class GatewayCommandRouter {
     }
 
     const nowMs = Date.now();
-    const healthRows: Array<SessionHealth & { title: string; projectName: string; question?: string }> =
+    const counts = await readSubagentCounts(sessions.filter(session => workersBySession.has(session.sessionId)));
+    const healthRows: Array<SessionHealth & { title: string; projectName: string; question?: string; agents: number }> =
       await Promise.all(
         sessions.map(async (session) => {
           const worker = workersBySession.get(session.sessionId);
           const failure = await readLatestFailure(session.sessionFile);
           const { state } = evaluateHealth(session, worker, failure, nowMs);
-          const title = await resolveSessionTitle(session);
+          const title = normalizeSessionTitle(watchUserText(session.name ?? ""));
           const projectName = Object.hasOwn(config.projects, session.projectAlias)
             ? config.projects[session.projectAlias].displayName
             : session.projectAlias;
@@ -975,6 +978,7 @@ export class GatewayCommandRouter {
             state,
             ...(failure ? { failure } : {}),
             title,
+            agents: counts.get(session.sessionId) ?? 0,
             projectName,
             ...(question ? { question } : {}),
           };
@@ -991,7 +995,8 @@ export class GatewayCommandRouter {
     const runningCount = openRows.filter((row) => row.state === "running").length;
     const startingCount = openRows.filter((row) => row.state === "starting").length;
     const stoppingCount = openRows.filter((row) => row.state === "stopping").length;
-    const idleCount = openRows.filter((row) => row.state === "idle") .length;
+    const agentCount = openRows.filter(row => row.state === "idle" && row.agents > 0).length;
+    const idleCount = openRows.filter(row => row.state === "idle" && !row.agents).length;
     const errorCount = visibleRows.filter((row) => row.state === "error" || row.state === "disconnected").length;
 
     const scope = all
@@ -1000,6 +1005,7 @@ export class GatewayCommandRouter {
     const summary = [
       `**总览** · ${scope}`,
       ...(runningCount ? [`${runningCount} 运行中`] : []),
+      ...(agentCount ? [`${agentCount} 子代理运行中`] : []),
       ...(startingCount ? [`${startingCount} 启动中`] : []),
       ...(stoppingCount ? [`${stoppingCount} 停止中`] : []),
       ...(idleCount ? [`${idleCount} 空闲`] : []),
@@ -1017,13 +1023,16 @@ export class GatewayCommandRouter {
     const tableRows = visibleRows.map((row) => {
       const index = String(row.session.publicIndex ?? "?");
       const question = escapeMarkdownTableCell(truncateMiddle(row.question ?? "(暂无提问)", 22));
-      const project = escapeMarkdownTableCell(row.projectName);
-      const state = formatHealthState(row.state);
+      const project = escapeMarkdownTableCell(row.title
+        ? `${truncateMiddle(row.title, 18)} · ${row.projectName}` : row.projectName);
+      let state = formatHealthState(row.state);
+      if (row.agents && row.state === "idle") state = `🟣 子代理运行中 ×${row.agents}`;
+      if (row.agents && row.state === "running") state += ` (+${row.agents})`;
       const activity = formatRelativeAge(row.session.lastActivityAt, nowMs);
       return `| ${index} | ${question} | ${project} | ${state} | ${activity} |`;
     });
     const table = [
-      "| 索引 | 最后提问 | 项目 | 状态 | 活动 |",
+      "| 索引 | 最后提问 | 标题 / 项目 | 状态 | 活动 |",
       "| --- | --- | --- | --- | --- |",
       ...tableRows,
     ].join("\n");
@@ -1035,7 +1044,7 @@ export class GatewayCommandRouter {
           "**需要处理**",
           ...attentionRows.map((row) => {
             const index = row.session.publicIndex ?? "?";
-            const title = row.title;
+            const title = row.title ? truncateSessionTitle(row.title) : row.projectName;
             if (row.state === "error" && row.failure) {
               const recovery = !row.worker || row.worker.state === "stale"
                 ? `; 可发送 \`/resume ${index}\` 重连`

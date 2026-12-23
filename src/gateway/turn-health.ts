@@ -421,8 +421,14 @@ function extractMessageText(content: unknown): string | undefined {
       .map((block) => (typeof block.text === "string" ? block.text : ""))
       .join(" ");
   }
-  const normalized = text.replace(/\s+/g, " ").trim();
+  const normalized = watchUserText(text).replace(/\s+/g, " ").trim();
   return normalized.length > 0 ? normalized : undefined;
+}
+
+/** 只解包 Hub 路由轮次, 格式不完整时不展示内部上下文. */
+export function watchUserText(text: string): string {
+  if (!text.trimStart().startsWith("[HUB_ROUTING_TURN:")) return text;
+  return /\n初步意图: [^\r\n]*\r?\n\r?\n原始用户消息: *([\s\S]*)/u.exec(text)?.[1] ?? "";
 }
 
 /**
