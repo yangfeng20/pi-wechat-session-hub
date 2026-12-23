@@ -42,6 +42,23 @@ import {
 const SESSION_FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi-session-manager.mjs");
 const LEGACY_RPC_FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi-rpc.mjs");
 
+const originalTempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT;
+test.afterEach(() => {
+  if (originalTempRoot === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+  else process.env.PI_SUBAGENTS_TEMP_ROOT = originalTempRoot;
+});
+
+async function saveSubagent(fixture: LifecycleFixture, owner: string, state: string) {
+  const directory = join(fixture.root, "async-subagent-runs", "child");
+  await mkdir(directory, { recursive: true });
+  const file = join(directory, "status.json");
+  await writeFile(file, JSON.stringify({
+    sessionId: owner, state, pid: process.pid, mode: "single", steps: [{ status: state }],
+    ...(state === "complete" ? { endedAt: Date.now() - 120_000 } : {}),
+  }));
+  return file;
+}
+
 interface LifecycleFixture {
   root: string;
   projectRoot: string;
@@ -65,6 +82,7 @@ interface AlertSinkRecord {
 
 async function createFixture(): Promise<LifecycleFixture> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-wechat-lifecycle-")));
+  process.env.PI_SUBAGENTS_TEMP_ROOT = root;
   const projectRoot = join(root, "projects");
   const projectPath = join(projectRoot, "demo");
   await mkdir(projectPath, { recursive: true });
@@ -1015,6 +1033,52 @@ test("重启核查发现未确认唤醒后只告警并允许未来周期重新�
   }
 });
 
+test("后台回收保护异步子代理, 串行复核能发现新启动的任务, 交接结束后可正常释放", async () => {
+  const fixture = await createFixture();
+  try {
+    const background = new FakeBackgroundWorkers(fixture);
+    const { coordinator } = createCoordinator(fixture, new FakeGatewayWorkers(fixture), background);
+    const old = fixture.clock.now - 31 * 60_000;
+    const session = await createSessionFixture(fixture, "parent", { lastActivityAt: old });
+    const instance = await createBackgroundInstanceFixture(fixture, session, { heartbeatAt: old, lastActivityAt: old });
+    background.setActivity(session.sessionId, { workerState: "idle", runtime: idleRuntime(), lastAgentActivityAt: old });
+    const file = await saveSubagent(fixture, session.sessionFile, "running");
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await saveSubagent(fixture, session.sessionId, "queued");
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await writeFile(file, "{");
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await writeFile(file, JSON.stringify({ state: "complete", sessionId: session.sessionId, endedAt: Date.now() }));
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await saveSubagent(fixture, "other-session", "running");
+    const index = join(fixture.root, "async-subagent-runs", ".active-runs");
+    await mkdir(index);
+    const marker = join(index, "starting");
+    await writeFile(marker, "");
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await rm(marker);
+    const release = background.releaseIdleIfEligible.bind(background);
+    background.releaseIdleIfEligible = async (...args) => {
+      await saveSubagent(fixture, session.sessionId, "running");
+      return release(...args);
+    };
+    await coordinator.tick();
+    assert.equal(background.guardDecisions.at(-1), "subagent_active");
+    assert.ok((await fixture.registry.readSnapshot()).instances[instance.instanceId]);
+    background.releaseIdleIfEligible = release;
+    await saveSubagent(fixture, session.sessionId, "complete");
+    await coordinator.tick();
+    assert.equal((await fixture.registry.readSnapshot()).instances[instance.instanceId], undefined);
+  } finally {
+    await cleanupFixture(fixture);
+  }
+});
+
 test("普通后台空闲 30 分钟才自动释放, 且 UI/路由入口/未落盘/队列/审核/异步活动/定时临近均保护", async () => {
   const fixture = await createFixture();
   try {
@@ -1394,6 +1458,10 @@ test("仅定时拉起的实例在任务完整结束且无其它工作后释放, 
       lastAgentActivityAt: fixture.clock.now - 10 * 60_000,
     });
 
+    await saveSubagent(fixture, done.session.sessionFile, "running");
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    await saveSubagent(fixture, done.session.sessionFile, "complete");
     await coordinator.tick();
     assert.deepEqual(background.releaseCalls.map((call) => call.sessionId), ["timer-done"]);
     const remaining = await fixture.registry.readSnapshot();
@@ -1462,6 +1530,11 @@ test("后台容量满载只回收安全候选, 无法回收时告警有界去重
       lastAgentActivityAt: old,
     });
 
+    await saveSubagent(fixture, timerSession.sessionId, "running");
+    await coordinator.reclaimCapacity({ maxWorkers: 2, activeCount: 2 });
+    assert.equal(background.releaseCalls.length, 0);
+    assert.equal(alerts.pop()?.title, "后台会话容量已满");
+    await saveSubagent(fixture, timerSession.sessionId, "complete");
     await coordinator.reclaimCapacity({ maxWorkers: 1, activeCount: 1 });
     assert.deepEqual(background.releaseCalls.map((call) => call.sessionId), ["capacity-timer"]);
     assert.equal(alerts.length, 0);

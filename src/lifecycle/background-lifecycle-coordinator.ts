@@ -13,6 +13,7 @@ import type {
   WorkerState,
 } from "../registry/types.ts";
 import type { PiRuntimeActivitySnapshot } from "../runtime/background-pi-worker.ts";
+import { readSubagentActivity } from "./subagent-activity.ts";
 import { LifecycleAlerts, type LifecycleAlertSink } from "./lifecycle-alerts.ts";
 import {
   LifecycleStore,
@@ -118,6 +119,7 @@ interface ReleaseContext {
   idleMs: number;
   quietMs: number;
   mode: ReleaseMode;
+  subagents?: () => ReturnType<typeof readSubagentActivity>;
   activity?: {
     workerState: WorkerState;
     runtime?: PiRuntimeActivitySnapshot;
@@ -501,6 +503,7 @@ export class BackgroundLifecycleCoordinator {
     const state = await this.store.read();
     const needed = Math.max(1, context.activeCount - context.maxWorkers + 1);
     let released = 0;
+    const subagents = this.batchSubagents(snapshot);
     const candidates = Object.values(snapshot.instances)
       .filter((instance) => instance.mode === "background" && instance.state === "idle")
       .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
@@ -527,6 +530,7 @@ export class BackgroundLifecycleCoordinator {
         idleMs,
         quietMs: this.quietMs,
         mode: "capacity",
+        subagents,
       });
       if (outcome.released) {
         released += 1;
@@ -986,6 +990,7 @@ export class BackgroundLifecycleCoordinator {
     const candidates = Object.values(snapshot.instances)
       .filter((instance) => instance.mode === "background" && instance.state === "idle")
       .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
+    const subagents = this.batchSubagents(snapshot);
     let releases = 0;
     for (const instance of candidates) {
       if (this.stopped || releases >= this.maxReleasesPerTick) {
@@ -1013,9 +1018,16 @@ export class BackgroundLifecycleCoordinator {
         idleMs,
         quietMs: this.quietMs,
         mode: "idle",
+        subagents,
       });
       if (result.released) releases++;
     }
+  }
+
+  /** 仅在存在合格候选时扫描一次. 串行区复核不使用这份快照. */
+  private batchSubagents(snapshot: RegistrySnapshot) {
+    let pending: ReturnType<typeof readSubagentActivity> | undefined;
+    return () => pending ??= readSubagentActivity(Object.values(snapshot.sessions), this.quietMs);
   }
 
   /**
@@ -1217,6 +1229,11 @@ export class BackgroundLifecycleCoordinator {
         eligible: false,
         reason: origin ? "other_work_after_task" : "idle_not_reached",
       };
+    }
+    const agents = await (context.subagents?.() ?? readSubagentActivity([session], quietMs));
+    const protection = agents.protectedSessions.get(session.sessionId);
+    if (protection || agents.uncertain) {
+      return { eligible: false, reason: protection ?? "subagent_unknown" };
     }
     return { eligible: true, reason: "eligible" };
   }

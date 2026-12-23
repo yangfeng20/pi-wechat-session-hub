@@ -46,7 +46,7 @@ import {
   type SessionHealth,
   type TurnFailure,
 } from "./turn-health.ts";
-import { readSubagentCounts } from "./watch-subagents.ts";
+import { readSubagentActivity } from "../lifecycle/subagent-activity.ts";
 
 export type InboundGatewayMessage = GatewayInboundMessage;
 
@@ -957,7 +957,7 @@ export class GatewayCommandRouter {
     }
 
     const nowMs = Date.now();
-    const counts = await readSubagentCounts(sessions.filter(session => workersBySession.has(session.sessionId)));
+    const { counts } = await readSubagentActivity(sessions.filter(session => workersBySession.has(session.sessionId)));
     const healthRows: Array<SessionHealth & { title: string; projectName: string; question?: string; agents: number }> =
       await Promise.all(
         sessions.map(async (session) => {
