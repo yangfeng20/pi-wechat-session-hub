@@ -13,6 +13,7 @@ import {
   type WorkerModel,
 } from "./worker-model.ts";
 import type { WorkerState } from "../registry/types.ts";
+import { detectsTextOnlyModel, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
 
 export interface BackgroundPiWorkerOptions {
   invocation: PiCliInvocation;
@@ -258,7 +259,7 @@ export class BackgroundPiWorker extends EventEmitter {
    * @throws {BackgroundWorkerBusyError} worker 正在执行其他 turn 时抛出。
    * @throws {PiRpcError} prompt 被拒绝、超时或没有最终文本时抛出。
    */
-  async prompt(message: string): Promise<string> {
+  async prompt(message: string, media?: PromptMedia): Promise<string> {
     if (this.currentState !== "idle") {
       throw new BackgroundWorkerBusyError("后台 Pi session 当前不可接受新消息。");
     }
@@ -267,6 +268,24 @@ export class BackgroundPiWorker extends EventEmitter {
     }
 
     this.setState("running");
+    let images = media?.images;
+    let skippedImages = false;
+    if (images?.length) {
+      try {
+        const state = await this.client.request({ type: "get_state" });
+        if (detectsTextOnlyModel(asRecord(state.data)?.model)) {
+          if (!media?.allowTextFallback) {
+            this.setState("idle");
+            return TEXT_ONLY_MODEL_NOTICE;
+          }
+          images = undefined;
+          skippedImages = true;
+        }
+      } catch (error) {
+        if (this.state !== "stale") this.setState("idle");
+        throw error;
+      }
+    }
     let accepted = false;
     let settled = false;
     let interrupted = false;
@@ -305,6 +324,7 @@ export class BackgroundPiWorker extends EventEmitter {
       const response = await this.client.request({
         type: "prompt",
         message,
+        ...(images?.length ? { images: images.map(toPiImageContent) } : {}),
       });
       const responseData = asRecord(response.data);
       if (responseData?.disposition === "handled") {
@@ -321,7 +341,7 @@ export class BackgroundPiWorker extends EventEmitter {
       if (!finalText) {
         throw new PiRpcError("Pi session 已结束本轮, 但没有可返回的 assistant 文本。");
       }
-      return finalText;
+      return skippedImages ? `${IMAGES_SKIPPED_NOTICE}\n\n${finalText}` : finalText;
     } catch (error) {
       abortController.abort();
       await settledPromise.catch(() => undefined);

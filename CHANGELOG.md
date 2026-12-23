@@ -6,6 +6,8 @@
 
 ### 新增
 
+- **统一接收微信附件**：图片交给支持视觉的模型；语音优先使用微信转写；普通文件和视频作为本轮可读的私有临时文件交给 Pi。支持图文混合消息及部分附件下载失败时继续处理。
+- 附件下载增加大小和数量限制，兼容旧版图片队列。升级后重开或重新加载 Pi TUI，再执行 `/wx restart`，无需重新扫码。
 - **后台生命周期管理**: Gateway 在持有 lease 期间以 10 秒有界轮询执行定时预唤醒、任务中断核查与空闲 worker 自动释放.
 - **原生 `sessionOnly` 定时任务预唤醒**: 仅扫描已授权项目默认路径 `.pi/subagents/schedules` 中可核实的 `sessionOnly` schedule, 提前 `runtime.scheduleWakeLeadMs` (默认 2 分钟) 按需恢复原会话或复用在线 owner; 不调用 `schedule.run`, 不修改 schedule/history, 不手动重放业务, 由 Pi 原生计时器执行. 同周期主动关闭只抑制当前周期, 后续周期仍可唤醒; 暂停、过期、已完成、项目共享、软链接、损坏文件及 owner/cwd/session id 不一致均跳过.
 - **后台空闲自动释放**: 普通后台 worker 空闲 `runtime.backgroundIdleReleaseMs` (默认 30 分钟) 后自动释放; 仅定时预唤醒实例在周期终态且经过 60 秒异步静默窗口且无其他工作后可释放. 释放前在 per-session 串行区复核实例身份、worker idle、`get_state` 的 `isStreaming`/`isCompacting`/`pendingMessageCount` 与非 Hub agent 活动; 保护路由入口、未落盘会话、UI owner、durable queue 活动、已认领的审核续接、临近 schedule 及不确定状态. 自动释放不清除 route/默认目标/绑定.

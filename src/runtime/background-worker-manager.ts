@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { stat } from "node:fs/promises";
 import { BackgroundPiWorker, type PiRuntimeActivitySnapshot } from "./background-pi-worker.ts";
+import type { PromptMedia } from "../gateway/inbound-images.ts";
 import type { PiCliInvocation } from "./pi-cli.ts";
 import type { WorkerModel } from "./worker-model.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
@@ -223,7 +224,7 @@ export class BackgroundWorkerManager {
    * @returns Pi 最终 assistant 文本。
    * @throws {BackgroundWorkerManagerError} session 没有本 manager 的活跃 worker 时抛出。
    */
-  async prompt(sessionId: string, message: string): Promise<string> {
+  async prompt(sessionId: string, message: string, _instanceId?: string, media?: PromptMedia): Promise<string> {
     return this.withSessionQueue(sessionId, async () => {
       const worker = this.workers.get(sessionId);
       if (!worker) {
@@ -233,7 +234,7 @@ export class BackgroundWorkerManager {
         );
       }
       try {
-        const text = await worker.prompt(message);
+        const text = await worker.prompt(message, media);
         const session = await this.findSession(sessionId);
         await this.registry.upsertSession({
           ...session,
