@@ -27,6 +27,9 @@ export interface WorkerInstanceRecord {
 }
 
 export interface SessionIndexRecord {
+  taskProfile?: { model: string; thinking: string };
+  /** 只允许产生本轮成功结果的后台实例参与快速释放, 恢复后的新实例不能复用旧凭据. */
+  taskCompletion?: { instanceId: string; at: string };
   sessionId: string;
   publicIndex?: number;
   sessionFile: string;

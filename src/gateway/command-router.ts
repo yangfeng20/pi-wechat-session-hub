@@ -133,6 +133,7 @@ export class GatewayCommandRouter {
   private readonly smartRouter?: SmartRouterService;
   private readonly routerCoordinator?: RouterCoordinator;
   private readonly sessionLifecycle: SessionLifecycleService;
+  private readonly independentTasks?: Pick<import("../lifecycle/independent-tasks.ts").IndependentTasks, "inbound">;
   private readonly reviewService?: ReviewService;
   private readonly history?: WechatHistory;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
@@ -157,6 +158,7 @@ export class GatewayCommandRouter {
     smartRouter?: SmartRouterService;
     routerCoordinator?: RouterCoordinator;
     sessionLifecycle?: SessionLifecycleService;
+    independentTasks?: Pick<import("../lifecycle/independent-tasks.ts").IndependentTasks, "inbound">;
     reviewService?: ReviewService;
     history?: WechatHistory;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
@@ -180,6 +182,7 @@ export class GatewayCommandRouter {
       registry: options.registry,
       workerManager: options.workerManager,
     });
+    this.independentTasks = options.independentTasks;
     this.reviewService = options.reviewService;
     this.history = options.history;
     this.uiModeCapability = options.uiModeCapability;
@@ -1449,7 +1452,13 @@ export class GatewayCommandRouter {
     attachments?: IlinkAttachment[],
   ): Promise<string> {
     try {
+      if ((command.kind === "task" || command.kind === "prompt") && !attachments?.length) {
+        const result = await this.independentTasks?.inbound(command.text, routeId, messageId ?? "", receivedAt ?? "");
+        if (result !== undefined) return result;
+      }
       switch (command.kind) {
+        case "task":
+          return "独立任务入口未启用.";
         case "help":
           return GATEWAY_HELP_TEXT;
         case "status":
@@ -2184,6 +2193,7 @@ const GATEWAY_HELP_TEXT = [
   "**会话命令**",
   "- `/new [--mode background|ui] [--project <别名>] [--name <名称>]`",
   "- `/sessions [--project <别名>] [--state active|saved|pending|all]`",
+  "- `/task list` 查看独立任务, `/task run <任务ID>` 另开会话执行一次",
   "- `/resume <索引或名称>` 切换会话",
   "- `/last [索引或名称]` 只读查看最近一轮对话",
   "- `/stop [索引或名称] [--force]` 关闭会话; 忙碌时仅用户明确 `--force` 才中断后关闭",

@@ -1486,6 +1486,73 @@ test("仅定时拉起的实例在任务完整结束且无其它工作后释放, 
   }
 });
 
+async function readyTask(fixture: LifecycleFixture, background: FakeBackgroundWorkers, id: string, at: number) {
+  const session = await createSessionFixture(fixture, id);
+  const instance = await createBackgroundInstanceFixture(fixture, session, { heartbeatAt: at, lastActivityAt: at });
+  await fixture.registry.upsertSession({
+    ...session, state: "active", lastActivityAt: iso(at), taskProfile: { model: "demo/model", thinking: "high" },
+    taskCompletion: { instanceId: instance.instanceId, at: iso(at) },
+  });
+  background.setActivity(id, { workerState: "idle", runtime: idleRuntime(), lastAgentActivityAt: at });
+  return instance;
+}
+
+test("独立任务成功收尾后 10 秒回收, 保护复用实例、当前目标、未结束续接与新活动", async () => {
+  const fixture = await createFixture();
+  try {
+    const background = new FakeBackgroundWorkers(fixture);
+    const { coordinator } = createCoordinator(fixture, new FakeGatewayWorkers(fixture), background, {
+      reviews: { hasPendingOrActiveContinuation: async id => id === "approving" },
+    });
+    const at = fixture.clock.now;
+    const ready = await readyTask(fixture, background, "done", at);
+    await readyTask(fixture, background, "approving", at);
+    await readyTask(fixture, background, "current", at);
+    await readyTask(fixture, background, "busy", at);
+    await readyTask(fixture, background, "recent", at);
+    await readyTask(fixture, background, "resumed", at);
+    await readyTask(fixture, background, "unconfirmed", at);
+    const { sessions } = await fixture.registry.readSnapshot();
+    await fixture.registry.upsertSession({ ...sessions.resumed, taskCompletion: { instanceId: "old", at: iso(at) } });
+    await fixture.registry.upsertSession({ ...sessions.unconfirmed, taskCompletion: undefined });
+    await fixture.registry.setRouterState({ mode: "smart", defaultTargetSessionId: "current", updatedAt: iso(at) });
+    background.setActivity("busy", { workerState: "idle", runtime: idleRuntime({ pendingMessageCount: 1 }) });
+    background.setActivity("recent", { workerState: "idle", runtime: idleRuntime(), lastAgentActivityAt: at + 1 });
+    fixture.clock.now = at + 9999;
+    await coordinator.tick();
+    assert.equal(background.releaseCalls.length, 0);
+    fixture.clock.now++;
+    await coordinator.tick();
+    assert.deepEqual(background.releaseCalls.map(c => c.sessionId), ["done"]);
+    const after = await fixture.registry.readSnapshot();
+    assert.equal(after.instances[ready.instanceId], undefined);
+    assert.equal(after.sessions.done.state, "saved");
+    assert.equal(after.sessions.done.sessionFile, sessions.done.sessionFile);
+    assert.equal(after.router.defaultTargetSessionId, "current");
+  } finally {
+    await cleanupFixture(fixture);
+  }
+});
+
+test("满载时独立任务先于已空闲的普通会话释放, 即使尚未达到轮询阈值", async () => {
+  const fixture = await createFixture();
+  try {
+    const background = new FakeBackgroundWorkers(fixture);
+    const { coordinator, alerts } = createCoordinator(fixture, new FakeGatewayWorkers(fixture), background);
+    const old = fixture.clock.now - 31 * 60_000;
+    const normal = await createSessionFixture(fixture, "aaa");
+    await createBackgroundInstanceFixture(fixture, normal);
+    background.setActivity("aaa", { workerState: "idle", runtime: idleRuntime(), lastAgentActivityAt: old });
+    await readyTask(fixture, background, "zzz", fixture.clock.now);
+    await coordinator.reclaimCapacity({ activeCount: 2, maxWorkers: 2 });
+    assert.deepEqual(background.releaseCalls.map(c => c.sessionId), ["zzz"]);
+    assert.equal(alerts.length, 0);
+    assert.equal((await fixture.registry.readSnapshot()).sessions.aaa.state, "active");
+  } finally {
+    await cleanupFixture(fixture);
+  }
+});
+
 test("后台容量满载只回收安全候选, 无法回收时告警有界去重", async () => {
   const fixture = await createFixture();
   try {

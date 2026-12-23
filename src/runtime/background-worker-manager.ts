@@ -90,7 +90,7 @@ export class BackgroundWorkerManager {
    * @returns 已启动 worker 的 session 索引记录。
    * @throws {BackgroundWorkerManagerError} worker 数量达到上限时抛出。
    */
-  async startNew(projectAlias: string, name?: string): Promise<SessionIndexRecord> {
+  async startNew(projectAlias: string, name?: string, _mode: "background" | "ui" = "background", taskProfile?: SessionIndexRecord["taskProfile"]): Promise<SessionIndexRecord> {
     return this.withStartQueue(async () => {
       const project = await this.projectService.resolve(projectAlias);
       await this.ensureBackgroundCapacity();
@@ -98,12 +98,14 @@ export class BackgroundWorkerManager {
       const worker = await BackgroundPiWorker.start({
         invocation: this.invocation,
         cwd: project.path,
+        taskProfile,
         name,
         sessionDirectory: this.sessionDirectory,
         env: this.env,
         disableDiscoveredResources: this.disableDiscoveredResources,
       });
       const session: SessionIndexRecord = {
+        ...(taskProfile ? { taskProfile } : {}),
         sessionId: worker.info.sessionId,
         sessionFile: worker.info.sessionFile,
         cwd: project.path,
@@ -182,6 +184,7 @@ export class BackgroundWorkerManager {
         invocation: this.invocation,
         cwd: project.path,
         sessionFile: session.sessionFile,
+        taskProfile: session.taskProfile,
         name: session.name,
         sessionDirectory: this.sessionDirectory,
         env: this.env,
@@ -236,10 +239,12 @@ export class BackgroundWorkerManager {
       try {
         const text = await worker.prompt(message, media);
         const session = await this.findSession(sessionId);
+        const at = new Date().toISOString();
         await this.registry.upsertSession({
           ...session,
+          ...(worker.info.taskProfile ? { taskCompletion: { instanceId: worker.info.instanceId, at } } : {}),
           state: await isPersistedSessionFile(session.sessionFile) ? "active" : "pending",
-          lastActivityAt: new Date().toISOString(),
+          lastActivityAt: at,
         });
         if (worker.state !== "stale") {
           await this.updateWorkerState(worker);
@@ -253,6 +258,7 @@ export class BackgroundWorkerManager {
         const session = await this.findSession(sessionId);
         await this.registry.upsertSession({
           ...session,
+          ...(session.taskProfile ? { taskCompletion: undefined } : {}),
           state: await isPersistedSessionFile(session.sessionFile) ? "active" : "pending",
           lastActivityAt: new Date().toISOString(),
         });

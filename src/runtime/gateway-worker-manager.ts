@@ -10,7 +10,7 @@ import type { WorkerModel } from "./worker-model.ts";
  * Gateway router 所需的统一 Pi worker 生命周期接口。
  */
 export interface GatewayWorkerService {
-  startNew(projectAlias: string, name?: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
+  startNew(projectAlias: string, name?: string, mode?: RuntimeMode, profile?: SessionIndexRecord["taskProfile"]): Promise<SessionIndexRecord>;
   resume(sessionId: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
   prompt(sessionId: string, message: string, instanceId?: string, media?: PromptMedia): Promise<string>;
   abort?(sessionId: string, instanceId?: string): Promise<boolean>;
@@ -51,11 +51,12 @@ export class GatewayWorkerManager implements GatewayWorkerService {
     projectAlias: string,
     name?: string,
     mode: RuntimeMode = "background",
+    profile?: SessionIndexRecord["taskProfile"],
   ): Promise<SessionIndexRecord> {
     if (mode === "ui") {
       return this.ui.startNew(projectAlias, name);
     }
-    return this.background.startNew(projectAlias, name);
+    return this.background.startNew(projectAlias, name, mode, profile);
   }
 
   /**

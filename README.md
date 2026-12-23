@@ -9,7 +9,7 @@ Pi WeChat Session Hub 是一个 Pi 扩展, 用微信管理本机多个 Pi 会话
 
 关闭所有 Pi TUI 后, 后台服务仍可通过微信收发消息; 在 Pi TUI 中用 `/resume` 恢复受管会话时, 会自动完成前后台 owner 交接, 微信消息随即进入可见终端.
 
-**从 0.1.x 升级到 0.2.0:** 先等待在途任务结束. 更新后在各前台会话执行 `/reload`, 再执行一次 `/wx restart` 和 `/wx status`. 无需重新扫码. 回退前请先排空队列, 旧版不识别图文合并事件. 详见 [更新日志](CHANGELOG.md).
+**升级到 0.2.1:** 先等待在途任务结束. 更新后在各前台会话执行 `/reload`, 再执行一次 `/wx restart` 和 `/wx status`. 无需重新扫码. 回退前请先排空队列, 旧版不识别图文合并事件. 详见 [更新日志](CHANGELOG.md).
 
 ## 目录
 
@@ -77,13 +77,13 @@ Pi 会从 npm 或 git 拉取包并自动安装依赖, 扩展注册到用户级�
 pi install npm:pi-wechat-session-hub
 
 # 固定版本, 避免升级带来的行为差异
-pi install npm:pi-wechat-session-hub@0.2.0
+pi install npm:pi-wechat-session-hub@0.2.1
 
 # 从 GitHub 安装, 跟随默认分支, 适合追最新提交
 pi install git:github.com/yangfeng20/pi-wechat-session-hub
 
 # 固定到 tag 或 commit
-pi install git:github.com/yangfeng20/pi-wechat-session-hub@v0.2.0
+pi install git:github.com/yangfeng20/pi-wechat-session-hub@v0.2.1
 ```
 
 安装后:
@@ -492,6 +492,10 @@ AI：
 
 Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册取消切换的钩子. 若恢复的 session 位于授权根内, bridge 会在切换后登记该 Pi runtime, 并按 route 规则连接微信; 未登记或授权范围外的 session 仍可由 Pi 本机恢复, 只是不会接入 Hub.
 
+## 独立定时任务
+
+可在 Hub 私有数据目录配置单次、每日或每周任务. 到点新建独立后台会话, 不切换微信当前会话. 微信发送 `/task list` 查看任务, `/task run <任务ID>` 单独运行一次, 不影响定时计划. 默认不启用, 详见[独立任务配置与恢复](docs/decisions/independent-tasks.md).
+
 ## 配置
 
 默认配置位置:
@@ -526,7 +530,7 @@ Pi TUI 的内置 `/resume` 始终由 Pi 自己处理, Hub extension 不再注册
   "routing": {
     "mode": "direct",
     "routerSessionName": "智能路由",
-    "routerProject": "byai",
+    "routerProject": "demo",
     "context": { "recentTurns": 5, "maxHistoryTokens": 2000 }
   }
 }

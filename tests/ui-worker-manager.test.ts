@@ -161,7 +161,7 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
   const agentDirectory = join(temporaryDirectory, "pi-agent");
   const managerDirectory = join(agentDirectory, "wechat-session-manager");
   const projectRoot = join(temporaryDirectory, "projects");
-  const projectPath = join(projectRoot, "byai");
+  const projectPath = join(projectRoot, "demo");
   const sessionFile = join(temporaryDirectory, "sessions", "ui-reload-session.jsonl");
   await mkdir(projectPath, { recursive: true });
   await mkdir(join(temporaryDirectory, "sessions"), { recursive: true });
@@ -171,7 +171,7 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
     allowedProjectRoots: [projectRoot],
     projects: {
       ...config.projects,
-      byai: { displayName: "测试项目", path: projectPath },
+      demo: { displayName: "测试项目", path: projectPath },
     },
   }));
   const projectService = new ProjectService(configStore);
@@ -249,7 +249,7 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
 
   try {
     await server.listen();
-    const created = await uiManager.startNew("byai", "测试字数");
+    const created = await uiManager.startNew("demo", "测试字数");
     assert.equal(created.name, "测试字数");
     assert.equal(created.sessionId, sessionId);
     const createdOwner = Object.values((await registry.readSnapshot()).instances).find((instance) =>

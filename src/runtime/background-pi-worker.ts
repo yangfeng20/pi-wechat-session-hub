@@ -12,10 +12,24 @@ import {
   WorkerModelError,
   type WorkerModel,
 } from "./worker-model.ts";
-import type { WorkerState } from "../registry/types.ts";
+import type { SessionIndexRecord, WorkerState } from "../registry/types.ts";
+import { fileURLToPath } from "node:url";
+
+type TaskProfile = SessionIndexRecord["taskProfile"];
+
+/** 启动和续接均核实实际配置, 不允许模糊匹配或降级. */
+function verifyTaskProfile(profile: TaskProfile, state: unknown): void {
+  if (!profile) return;
+  const data = asRecord(state);
+  const model = asRecord(data?.model);
+  if (!model || model.provider + "/" + model.id !== profile.model || data?.thinkingLevel !== profile.thinking) {
+    throw new PiRpcError("独立任务模型或思考等级不符, 已停止投递.");
+  }
+}
 import { detectsTextOnlyModel, markSkippedImages, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
 
 export interface BackgroundPiWorkerOptions {
+  taskProfile?: TaskProfile;
   invocation: PiCliInvocation;
   cwd: string;
   name?: string;
@@ -29,6 +43,7 @@ export interface BackgroundPiWorkerOptions {
 }
 
 export interface BackgroundPiSessionInfo {
+  taskProfile?: TaskProfile;
   instanceId: string;
   pid: number;
   processBirthId: string;
@@ -128,6 +143,15 @@ export class BackgroundPiWorker extends EventEmitter {
     if (options.name) {
       args.push("--name", options.name);
     }
+    if (options.taskProfile) {
+      const { model, thinking } = options.taskProfile;
+      const split = model.indexOf("/");
+      if (split <= 0 || split === model.length - 1) throw new PiRpcError("独立任务模型格式错误.");
+      // 白名单加载, 避免新会话或审核续接接管项目共享调度.
+      args.push("--no-extensions", "-e", fileURLToPath(new URL("../../extensions/wechat-session-hub.ts", import.meta.url)),
+        "--provider", model.slice(0, split), "--model", model.slice(split + 1), "--thinking", thinking);
+      if (!options.disableDiscoveredResources) args.push("-e", "builtin:mcp");
+    }
     if (options.disableDiscoveredResources) {
       args.push(
         "--no-extensions",
@@ -157,6 +181,10 @@ export class BackgroundPiWorker extends EventEmitter {
         );
       }
       const state = asRecord(stateResponse.data);
+      verifyTaskProfile(options.taskProfile, state);
+      if (options.taskProfile && !options.sessionFile && state?.messageCount !== 0) {
+        throw new PiRpcError("独立任务未获得空白上下文.");
+      }
       const sessionId = state?.sessionId;
       const sessionFile = state?.sessionFile;
       if (typeof sessionId !== "string" || !sessionId || typeof sessionFile !== "string" || !sessionFile) {
@@ -170,6 +198,7 @@ export class BackgroundPiWorker extends EventEmitter {
         throw new PiRpcError("Pi RPC 在完成启动握手后立即退出。");
       }
       const info: BackgroundPiSessionInfo = {
+        ...(options.taskProfile ? { taskProfile: options.taskProfile } : {}),
         instanceId: randomUUID(),
         pid,
         processBirthId: `${pid}:${client.spawnedAt}`,
@@ -268,6 +297,14 @@ export class BackgroundPiWorker extends EventEmitter {
     }
 
     this.setState("running");
+    if (this.info.taskProfile) {
+      try {
+        verifyTaskProfile(this.info.taskProfile, (await this.client.request({ type: "get_state" })).data);
+      } catch (error) {
+        this.setState("idle");
+        throw error;
+      }
+    }
     let images = media?.images;
     let skippedImages = false;
     if (images?.length) {

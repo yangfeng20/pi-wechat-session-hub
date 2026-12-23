@@ -59,7 +59,7 @@ test("控制 IPC 可完整返回超过 128KB 的响应并优雅关闭", async ()
   const largeSessions = Array.from({ length: 488 }, (_, index) => ({
     sessionId: `session-${index}`,
     name: `会话 ${index}`,
-    projectAlias: "byai",
+    projectAlias: "demo",
     mode: "background",
     state: "saved",
     lastActivityAt: "2026-12-18T00:00:00.000Z",

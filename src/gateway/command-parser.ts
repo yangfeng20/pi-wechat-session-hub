@@ -4,6 +4,7 @@ import { parseModelCommandArgument } from "../router/model-intent.ts";
 
 export type GatewayCommand =
   | { kind: "help" }
+  | { kind: "task"; text: string }
   | { kind: "status" }
   | { kind: "renew" }
   | { kind: "router"; action: "on" | "off" | "status" }
@@ -67,6 +68,7 @@ export function parseGatewayCommand(text: string): GatewayCommand {
 
   const commandName = tokens[0].slice(1).toLowerCase();
   const arguments_ = tokens.slice(1);
+  if (commandName === "task") return { kind: "task", text: trimmed };
   if (commandName === "help") {
     ensureNoArguments(arguments_);
     return { kind: "help" };

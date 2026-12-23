@@ -125,6 +125,8 @@ export class SessionLifecycleService {
     mode?: RuntimeMode;
     initialTask?: string;
     routeId?: string;
+    activate?: boolean;
+    taskProfile?: SessionIndexRecord["taskProfile"];
   }): Promise<SessionLifecycleResult> {
     const alias = options.projectAlias?.trim();
     if (!alias) {
@@ -152,16 +154,19 @@ export class SessionLifecycleService {
       throw new SessionLifecycleError("project_not_authorized", "项目未登记或不在授权根内, 未创建会话。");
     }
 
-    const created = await this.options.workerManager.startNew(alias, name || undefined, mode);
+    if (options.taskProfile && (mode !== "background" || options.activate !== false)) {
+      throw new SessionLifecycleError("task_invalid", "独立任务仅允许静默后台启动.");
+    }
+    const created = await this.options.workerManager.startNew(alias, name || undefined, mode, options.taskProfile);
     const indexedSnapshot = await this.options.registry.readSnapshot();
     let session = indexedSnapshot.sessions[created.sessionId] ?? created;
     const smartMode = indexedSnapshot.router.mode === "smart";
     let owner = await this.resolveOwner(session.sessionId, mode);
 
     try {
-      if (smartMode) {
+      if (options.activate !== false && smartMode) {
         await this.setSmartDefaultTarget(session.sessionId);
-      } else if (options.routeId) {
+      } else if (options.activate !== false && options.routeId) {
         if (!owner) {
           throw new SessionLifecycleError(
             "worker_not_found",

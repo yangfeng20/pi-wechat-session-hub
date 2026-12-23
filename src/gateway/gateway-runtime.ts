@@ -16,6 +16,7 @@ import { IlinkMediaDownloader } from "./wechat-ilink/media-download.ts";
 import { InboundAttachmentService, clearInboundFiles } from "./inbound-attachments.ts";
 import { clearStagedUiImages } from "./inbound-images.ts";
 import { GatewayLease } from "../registry/gateway-lease.ts";
+import { IndependentTasks } from "../lifecycle/independent-tasks.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { GatewayStatusRecord, RouteRecord, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import { isRecordedProcessAlive } from "../system/process-liveness.ts";
@@ -245,7 +246,16 @@ export class GatewayRuntime extends EventEmitter {
         gatewayWorkerManager,
         (sessionId, message) => smartRouter.promptWithFallback(sessionId, message, undefined, false, false),
       );
+      const taskWorkers = gatewayWorkerManager;
+      const independentTasks = new IndependentTasks({
+        directory: dataDirectory,
+        assertOwned: () => lease.assertOwned(),
+        create: (request): ReturnType<SessionLifecycleService["createSession"]> => sessionLifecycle.createSession(request),
+        prompt: (id, task) => taskWorkers.prompt(id, task),
+        alert: text => notificationService.notify({ title: "独立定时任务异常", text, source: "hub-schedule" }),
+      });
       const lifecycleCoordinator = new BackgroundLifecycleCoordinator({
+        independentTasks,
         configStore: options.configStore,
         projectService: options.projectService,
         registry,
@@ -278,6 +288,7 @@ export class GatewayRuntime extends EventEmitter {
         { authorizedUserId: config.wechat.authorizedUserId },
       );
       const router = new GatewayCommandRouter({
+        independentTasks,
         attachmentService,
         configStore: options.configStore,
         projectService: options.projectService,

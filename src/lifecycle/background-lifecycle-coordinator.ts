@@ -32,6 +32,23 @@ import {
 
 const DEFAULT_POLL_INTERVAL_MS = 10_000;
 const DEFAULT_ASYNC_HANDOFF_QUIET_MS = 60_000;
+const TASK_RELEASE_DELAY_MS = 10_000;
+
+/** 独立任务完成后可回收其后台进程, 不清除会话索引、审核或历史. */
+function completedTask(snapshot: RegistrySnapshot, instance: WorkerInstanceRecord): boolean {
+  const session = snapshot.sessions[instance.sessionId];
+  return Boolean(session?.taskProfile && session.taskCompletion?.instanceId === instance.instanceId &&
+    session.taskCompletion.at === session.lastActivityAt && parseTime(session.lastActivityAt) !== undefined &&
+    snapshot.router.defaultTargetSessionId !== session.sessionId &&
+    snapshot.router.directSessionId !== session.sessionId);
+}
+
+function idleCandidates(snapshot: RegistrySnapshot): WorkerInstanceRecord[] {
+  return Object.values(snapshot.instances)
+    .filter(instance => instance.mode === "background" && instance.state === "idle")
+    .sort((a, b) => Number(completedTask(snapshot, b)) - Number(completedTask(snapshot, a)) ||
+      a.instanceId.localeCompare(b.instanceId));
+}
 const DEFAULT_MAX_WAKES_PER_TICK = 4;
 const DEFAULT_MAX_RELEASES_PER_TICK = 4;
 const DEFAULT_MAX_ALERTS_PER_TICK = 3;
@@ -101,6 +118,7 @@ export interface BackgroundLifecycleCoordinatorOptions {
   pollIntervalMs?: number;
   asyncHandoffQuietMs?: number;
   maxWakesPerTick?: number;
+  independentTasks?: Pick<import("./independent-tasks.ts").IndependentTasks, "tick" | "stop">;
   maxReleasesPerTick?: number;
   maxAlertsPerTick?: number;
 }
@@ -222,6 +240,7 @@ export class BackgroundLifecycleCoordinator {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    await this.options.independentTasks?.stop();
     await this.tickChain.catch(() => undefined);
   }
 
@@ -240,6 +259,8 @@ export class BackgroundLifecycleCoordinator {
       }
       try {
         const now = this.now();
+        await this.options.independentTasks?.tick(now);
+        if (this.stopped) return;
         const config = await this.loadConfig();
         // 每轮共享发现快照, 真正启动和回收前再读取磁盘复核.
         const discovery = await this.loadDiscovery(now);
@@ -504,9 +525,7 @@ export class BackgroundLifecycleCoordinator {
     const needed = Math.max(1, context.activeCount - context.maxWorkers + 1);
     let released = 0;
     const subagents = this.batchSubagents(snapshot);
-    const candidates = Object.values(snapshot.instances)
-      .filter((instance) => instance.mode === "background" && instance.state === "idle")
-      .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
+    const candidates = idleCandidates(snapshot);
     for (const instance of candidates) {
       if (released >= needed || released >= this.maxReleasesPerTick || this.stopped) {
         break;
@@ -987,9 +1006,7 @@ export class BackgroundLifecycleCoordinator {
     }
     const snapshot = await this.options.registry.readSnapshot();
     const state = await this.store.read();
-    const candidates = Object.values(snapshot.instances)
-      .filter((instance) => instance.mode === "background" && instance.state === "idle")
-      .sort((left, right) => left.instanceId.localeCompare(right.instanceId));
+    const candidates = idleCandidates(snapshot);
     const subagents = this.batchSubagents(snapshot);
     let releases = 0;
     for (const instance of candidates) {
@@ -1223,8 +1240,12 @@ export class BackgroundLifecycleCoordinator {
       (activity.lastAgentActivityAt !== undefined && activity.lastAgentActivityAt > completionMs + 2000)
     );
     const timerCompleted = Boolean(origin) && completionMs !== undefined && !activityAfterCompletion;
+    // 独立任务不加载原生调度扩展. 正常回收留出一轮交接时间, 满载时完成双重空闲核查即可优先释放.
+    const taskFinished = !origin && completedTask(snapshot, instance) &&
+      sessionActivityMs !== undefined && (activity.lastAgentActivityAt ?? 0) <= sessionActivityMs &&
+      idleFor >= (context.mode === "capacity" ? 0 : TASK_RELEASE_DELAY_MS);
     const idleSatisfied = idleFor >= idleMs;
-    if (!idleSatisfied && !timerCompleted) {
+    if (!idleSatisfied && !timerCompleted && !taskFinished) {
       return {
         eligible: false,
         reason: origin ? "other_work_after_task" : "idle_not_reached",
