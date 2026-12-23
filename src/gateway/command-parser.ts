@@ -1,9 +1,10 @@
 import { tokenizeCommandArguments, CommandTokenizeError } from "../commands/tokenizer.ts";
+import { GATEWAY_COMMAND_USAGE, HELP_USAGE, isHelpTopic, ROUTER_MODEL_USAGE, type HelpTopic } from "./command-help.ts";
 import type { RuntimeMode } from "../config/types.ts";
 import { parseModelCommandArgument } from "../router/model-intent.ts";
 
 export type GatewayCommand =
-  | { kind: "help" }
+  | { kind: "help"; topic?: HelpTopic }
   | { kind: "task"; text: string }
   | { kind: "status" }
   | { kind: "renew" }
@@ -70,8 +71,12 @@ export function parseGatewayCommand(text: string): GatewayCommand {
   const arguments_ = tokens.slice(1);
   if (commandName === "task") return { kind: "task", text: trimmed };
   if (commandName === "help") {
-    ensureNoArguments(arguments_);
-    return { kind: "help" };
+    if (arguments_.length === 0) return { kind: "help" };
+    const topic = arguments_[0].toLowerCase();
+    if (arguments_.length !== 1 || !isHelpTopic(topic)) {
+      throw new GatewayCommandParseError("用法: " + HELP_USAGE);
+    }
+    return { kind: "help", topic };
   }
   if (commandName === "status") {
     ensureNoArguments(arguments_);
@@ -86,7 +91,7 @@ export function parseGatewayCommand(text: string): GatewayCommand {
       const intent = parseModelCommandArgument(arguments_.slice(1).join(" "));
       if (intent.kind === "none") {
         throw new GatewayCommandParseError(
-          "用法: /router model [list|default|previous|关键词或完整provider/id]",
+          "用法: " + ROUTER_MODEL_USAGE,
         );
       }
       return {
@@ -351,9 +356,6 @@ function extractRawArguments(input: string): string {
   const match = input.match(/^\s*\/projects(?:\s+([\s\S]*))?$/i);
   return match?.[1]?.trim() ?? "";
 }
-
-const GATEWAY_COMMAND_USAGE =
-  "用法: /new [--mode background|ui] [--project <alias>] [--name <名称>] | /sessions [--project <alias>] [--state active|saved|pending|all] | /watch [--all] | /resume <会话索引|名称> | /last [会话索引|名称] | /stop [会话索引|名称] [--force] | /abort [会话索引|名称] | /retry <message-id> --confirm | /router on|off|status | /router model [list|default|previous|关键词或完整provider/id] | /status | /projects | /help";
 
 /**
  * 创建统一格式的 command usage 错误。

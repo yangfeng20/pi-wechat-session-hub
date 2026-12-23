@@ -2,6 +2,15 @@
 
 此能力默认关闭. 只读取 Hub 数据目录下的 `independent-tasks.json`, 不读取项目内的任务配置. 该文件能以本机用户权限启动 AI 任务, 只能由受信任的操作者维护. 不在文件内存放密钥. 项目必须已登记且仍在授权根内.
 
+## 首次配置
+
+1. 在电脑的 Pi 中执行 `/wx status` 和 `/wx projects`, 确认目标目录已授权, 记下项目别名.
+2. 默认文件是 `~/.pi/agent/wechat-session-manager/independent-tasks.json`. 如设置了 `PI_CODING_AGENT_DIR`, 用它替换 `~/.pi/agent`. 这是本机私有文件, 不要放进项目仓库.
+3. 首次配置可复制下面的数组. 已有任务时请保留原有条目, 只追加新对象. 替换项目别名、模型和思考等级, 先保留 `paused: true`.
+4. 在微信发 `/task list` 确认能看到暂停的任务. 核对计划后, 将 `paused` 改为 `false`. 避开计划时间, 用 `/task run weekly-check` 试跑, 再用 `/watch` 查进度.
+
+需要人工确认生成内容时, 由工作会话[发起审核](../guide/review.md). 仅仅配置定时任务不会自动提审.
+
 ## 示例
 
 ```json

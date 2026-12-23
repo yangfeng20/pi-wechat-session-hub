@@ -11,6 +11,7 @@ import { parseProjectCommand, ProjectCommandParseError } from "../commands/proje
 import { DEFAULT_ATTACHMENT_PROMPT, DEFAULT_IMAGE_PROMPT } from "./wechat-ilink/media-reference.ts";
 import { classifyModelMessage } from "../router/model-intent.ts";
 import { parseGatewayCommand, GatewayCommandParseError } from "./command-parser.ts";
+import { gatewayHelp } from "./command-help.ts";
 import {
   DurableMessageQueue,
   DurableQueueError,
@@ -1460,7 +1461,7 @@ export class GatewayCommandRouter {
         case "task":
           return "独立任务入口未启用.";
         case "help":
-          return GATEWAY_HELP_TEXT;
+          return gatewayHelp(command.topic);
         case "status":
           return await this.formatStatus(routeId, config);
         case "renew":
@@ -2186,37 +2187,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function formatSessionLabel(session: SessionIndexRecord): string {
   return `#${session.publicIndex ?? "?"} ${session.name ?? session.projectAlias}`;
 }
-
-const GATEWAY_HELP_TEXT = [
-  "**微信命令帮助**",
-  "",
-  "**会话命令**",
-  "- `/new [--mode background|ui] [--project <别名>] [--name <名称>]`",
-  "- `/sessions [--project <别名>] [--state active|saved|pending|all]`",
-  "- `/task list` 查看独立任务, `/task run <任务ID>` 另开会话执行一次",
-  "- `/resume <索引或名称>` 切换会话",
-  "- `/last [索引或名称]` 只读查看最近一轮对话",
-  "- `/stop [索引或名称] [--force]` 关闭会话; 忙碌时仅用户明确 `--force` 才中断后关闭",
-  "- `/abort [索引或名称]` 仅中断正在执行的任务并保留会话活跃",
-  "",
-  "**项目命令**",
-  "- `/projects` 列出已登记项目",
-  "- `/projects add <别名> --name <名称> --path <绝对路径>`",
-  "- `/projects remove <别名>`",
-  "- `/projects default <别名>`",
-  "",
-  "**Hub 状态与队列**",
-  "- `/router on|off|status` 开关或查看智能路由模式",
-  "- `/router model [list|status|default|previous|关键词或完整provider/id|序号]` 查询或切换路由模型",
-  "- `/status` 查看连接与当前会话状态",
-  "- `/watch [--all]` 总览运行中与异常会话, `--all` 查看全部",
-  "- `/retry <message-id> --confirm` 重新执行失败消息 (可能产生副作用)",
-  "",
-  "**通知通道**",
-  "- `/renew` 续命通知通道并补发积压通知 (零副作用, 不触发会话)",
-  "",
-  "发送 `/help` 查看此帮助。",
-].join("\n");
 
 /**
  * 将 durable queue dispatch 结果规范化为 Gateway receive 结果。

@@ -187,6 +187,20 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
     assert.match(helpText, /Hub 状态/);
     assert.match(helpText, /\/sessions \[--project <别名>\]/);
     assert.doesNotMatch(helpText, /--page/);
+    for (const [topic, expected] of [
+      ["sessions", "/abort 12"], ["watch", "子代理运行中"], ["router", "/router model list"],
+      ["task", "independent-tasks.json"], ["review", "修改 2:"], ["examples", "/last 12"],
+    ] as const) {
+      const answer = await router.receive({
+        messageId: "wx-help-" + topic,
+        senderId: "wx-user-1",
+        text: "/help " + topic,
+      });
+      assert.equal(answer.state, "completed");
+      const body = sentReplies.at(-1)?.text ?? "";
+      assert.ok(body.includes(expected), topic);
+      assert.ok(!body.includes("**微信命令帮助**"));
+    }
 
     const transcriptSession = (await registry.readSnapshot()).sessions[sessionId!];
     await appendFile(transcriptSession.sessionFile, `${[

@@ -29,6 +29,7 @@
     "extensions/",
     "src/",
     "scripts/",
+    "docs/guide/",
     "docs/decisions/",
     "docs/implementation-spec.md",
     "README.md",

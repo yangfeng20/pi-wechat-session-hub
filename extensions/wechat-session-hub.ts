@@ -43,7 +43,12 @@ const HELP_TEXT = [
   "  status - 查看连接、项目和授权根目录状态",
   "  /wx attachments - 在本机选择并打开当前分支的历史图片",
   "  roots add-current - 授权当前目录及其子目录并接入当前会话",
-  "  help - 查看命令说明",
+  "  stop / restart - 安全停止或重启后台连接, 不等于关闭单个会话",
+  "  autostart on / off - 开关 Windows 登录后自动连接",
+  "  help - 查看本机命令说明",
+  "微信里发送 /help 看命令总览, /help examples 看使用示例.",
+  "  /help sessions - 会话与附件; /help watch - 进度、子代理和后台回收",
+  "  /help router - 路由与模型; /help task - 定时任务; /help review - 审核与修改",
   "  可见 UI 模式需要 Windows Terminal; 当前系统不支持或找不到 wt.exe 时会阻塞并在提示中说明原因.",
   "/wechat-manager - /wx 的兼容别名",
 ].join("\n");

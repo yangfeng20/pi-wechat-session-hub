@@ -1,9 +1,43 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { gatewayHelp, HELP_TOPICS, HELP_USAGE } from "../src/gateway/command-help.ts";
 import {
   GatewayCommandParseError,
   parseGatewayCommand,
 } from "../src/gateway/command-parser.ts";
+
+test("微信帮助兼容无参数入口, 未知主题和多余参数不作为工作指令", () => {
+  assert.deepEqual(parseGatewayCommand("/help"), { kind: "help" });
+  assert.deepEqual(parseGatewayCommand("/HELP TASK"), { kind: "help", topic: "task" });
+  for (const invalid of ["/help missing", "/help task run", "/help constructor", "/help __proto__"]) {
+    assert.throws(() => parseGatewayCommand(invalid),
+      error => error instanceof GatewayCommandParseError && error.message.includes(HELP_USAGE));
+  }
+  assert.throws(() => parseGatewayCommand("/status extra"), /\/task list.*\/task run.*\/renew.*\/help/);
+});
+
+test("帮助主题在命令解析、微信总览、首页和速查表中保持一致", () => {
+  const overview = gatewayHelp();
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const guide = readFileSync(new URL("../docs/guide/commands.md", import.meta.url), "utf8");
+  assert.ok(guide.includes(HELP_USAGE));
+  for (const topic of Object.keys(HELP_TOPICS)) {
+    const input = "/help " + topic;
+    assert.deepEqual(parseGatewayCommand(input), { kind: "help", topic });
+    for (const source of [overview, readme, guide]) assert.ok(source.includes(input), input);
+  }
+  const examples = [
+    "/new --name 文档检查", "/sessions --state saved", "/resume 12", "/last 12",
+    "/stop 12", "/abort 12", "/projects", "/task list", "/task run weekly-check",
+    "/router on", "/router model status", "/watch --all", "/status", "/renew", "/retry msg --confirm",
+  ];
+  for (const command of examples) {
+    const name = command.match(/^\S+(?: (?:list|run|model))?/)![0];
+    assert.notEqual(parseGatewayCommand(command).kind, "prompt");
+    assert.ok(overview.includes(name) && guide.includes(name), name);
+  }
+});
 
 test("解析新建后台 session, 支持带空格的 session name", () => {
   assert.deepEqual(

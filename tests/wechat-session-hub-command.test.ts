@@ -100,6 +100,9 @@ test("/wx 回车打开操作菜单, 兼容别名使用同一菜单", async () =>
     } as unknown as ExtensionCommandContext);
     assert.match(notifications.at(-1)!, /没有保存用户图片/);
     assert.match(notifications[0], /\/wx \[login\|start\|stop\|restart\|status/);
+    for (const topic of ["sessions", "watch", "router", "task", "review", "examples"]) {
+      assert.ok(notifications[0].includes("/help " + topic), topic);
+    }
   } finally {
     if (previousAgentDirectory === undefined) {
       delete process.env.PI_CODING_AGENT_DIR;
