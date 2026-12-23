@@ -431,7 +431,7 @@ test("UI worker 握手、Pi 原生会话切换和微信 route 目标选择", { t
     });
     assert.equal(await imagePrompt(), "UI fake reply: 请看图 [收到 PNG]");
     assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);
-    Object.assign(workers[0].context, { model: { input: ["text"] } });
+    Object.assign(workers[0].modelState.current!, { input: ["text"] });
     assert.match(await imagePrompt(), /模型不支持图片输入/);
     assert.match(await imagePrompt(true), /仅处理了文字和其他可用附件。\n\nUI fake reply: 请看图$/);
     assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);

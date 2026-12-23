@@ -1635,6 +1635,11 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
       continuation: { onApprovePrompt: "执行发布" },
     });
     const approve = { messageId: "rv-approve-1", senderId: "wx-reviewer", text: "通过" };
+    const attachments = [{ kind: "voice" as const, transcript: "示例" }];
+    await router.receive({ ...approve, attachments, messageId: "with-media" });
+    assert.equal((await reviewStore.read()).records[first.reviewId].status, "pending");
+    assert.equal((await router.acceptInbound({ ...approve, text: "/stop", attachments, messageId: "stop-media" })).state, "rejected");
+    assert.equal(prompts.length, 0);
     const accepted = await router.receive(approve);
     assert.equal(accepted.state, "completed");
     const replay = await router.receive(approve);

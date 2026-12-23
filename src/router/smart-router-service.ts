@@ -342,9 +342,10 @@ export class SmartRouterService {
     instanceId: string | undefined,
     isRouter: boolean,
     canRetry: boolean,
+    media?: import("../gateway/inbound-images.ts").PromptMedia,
   ): Promise<string> {
     try {
-      const reply = await this.workerManager.prompt(sessionId, text, instanceId);
+      const reply = await this.workerManager.prompt(sessionId, text, instanceId, media);
       await this.safeConfirm(sessionId);
       return reply;
     } catch (error) {
@@ -571,6 +572,7 @@ export class SmartRouterService {
     if (!turn) {
       return;
     }
+    if (turn.hasAttachments && operation === "router_set_default") throw new RouterPromptError("带附件时不能切换默认会话.");
     if (
       operation === "router_status" ||
       operation === "router_sessions" ||
@@ -752,13 +754,14 @@ export class SmartRouterService {
         "智能路由入口会话不存在; 请先执行 /router on 重新建立路由会话。",
       );
     }
-    const modelIntent = await this.detectModelIntent(text, routerSession.sessionId);
+    const modelIntent = context?.attachmentKinds?.length ? undefined : await this.detectModelIntent(text, routerSession.sessionId);
     if (modelIntent) {
       return { kind: "meta", reply: await this.handleModelIntent(text, routerSession.sessionId, modelIntent) };
     }
     await this.ensureOwner(routerSession);
     const intentHint = classifyRouterIntent(text, context);
     const active = this.beginTurn(routerSession.sessionId, text, intentHint, turnId, originalMessage);
+    active.hasAttachments = !!context?.attachmentKinds?.length;
     active.reviews = context?.reviews ?? [];
     try {
       const owner = await this.workerManager.getAvailableOwner?.(routerSession.sessionId);

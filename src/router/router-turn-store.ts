@@ -30,6 +30,7 @@ export interface RouterSummary {
 
 /** 结构化澄清, 仅未完成项保留原文与候选。 */
 export interface RouterClarification {
+  attachments?: import("../gateway/channel-types.ts").IlinkAttachment[];
   question: string;
   candidates: string[];
   candidateSessionIds: string[];
@@ -45,6 +46,7 @@ export interface RouterAttemptRecord {
   messageId: string;
   turnId?: string;
   status: RouterAttemptStatus;
+  attachmentTurn?: boolean;
   targetSessionId?: string;
   targetLabel?: string;
   failureReason?: string;
@@ -200,6 +202,7 @@ export class RouterTurnStore {
     routeId: string;
     messageId: string;
     turnId: string;
+    attachmentTurn?: boolean;
   }): Promise<{ record: RouterAttemptRecord; created: boolean }> {
     const key = RouterTurnStore.keyFor(input.routeId, input.messageId);
     const now = new Date().toISOString();
@@ -215,6 +218,7 @@ export class RouterTurnStore {
         routeId: input.routeId,
         messageId: input.messageId,
         turnId: input.turnId,
+        ...(input.attachmentTurn ? { attachmentTurn: true } : {}),
         status: "attempted",
         createdAt: now,
         updatedAt: now,

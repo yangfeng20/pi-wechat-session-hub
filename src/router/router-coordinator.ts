@@ -42,6 +42,7 @@ function summarizeExchange(userText: string, reply?: string, label?: string) {
 
 /** 一次协调输入, 来自 durable queue 的 routeId 与 messageId。 */
 export interface RouterCoordinateInput {
+  attachments?: import("../gateway/channel-types.ts").IlinkAttachment[];
   receivedAt?: string;
   routeId: string;
   messageId: string;
@@ -64,6 +65,7 @@ export class RouterCoordinator {
    */
   constructor(private readonly options: {
     smartRouter: SmartRouterService;
+    attachmentService?: import("../gateway/inbound-attachments.ts").InboundAttachmentService;
     store: RouterTurnStore;
     registry: ManagerRegistry;
     workerManager: GatewayWorkerService;
@@ -119,12 +121,9 @@ export class RouterCoordinator {
 
     const receivedAt = input.receivedAt ?? new Date().toISOString();
     const context = await this.buildContext(input.routeId, input.messageId, receivedAt);
-    const managedDefault = await this.tryDefaultManagement(input.text);
-    if (managedDefault) {
-      return managedDefault;
-    }
-
-    const clarificationReply = await this.matchClarification(input.routeId, input.text);
+    const hasAttachments = !!input.attachments?.length;
+    if (hasAttachments) context.attachmentKinds = input.attachments?.map(item => item.kind);
+    const clarificationReply = hasAttachments ? undefined : await this.matchClarification(input.routeId, input.text);
     if (clarificationReply && context.reviewGuard) return REVIEW_CLARIFY;
     if (clarificationReply) {
       const replyKey = RouterTurnStore.keyFor(input.routeId, input.messageId);
@@ -132,6 +131,7 @@ export class RouterCoordinator {
         routeId: input.routeId,
         messageId: input.messageId,
         turnId: clarificationReply.record.turnId ?? replyKey,
+        attachmentTurn: !!clarificationReply.record.clarification?.attachments?.length,
       });
       if (!attempt.created) {
         return this.replayReply(attempt.record);
@@ -145,16 +145,31 @@ export class RouterCoordinator {
         const consumed = snapshot.attempts[clarificationReply.record.key];
         if (consumed && consumed.status === "clarifying") {
           consumed.status = "attempted";
+          delete consumed.clarification;
           consumed.updatedAt = new Date().toISOString();
         }
       });
       return this.deliverClarified(clarificationReply.record, clarificationReply.sessionId, replyKey);
     }
 
+    // 新话题不能让后续数字回复继续确认旧附件.
+    if (context.clarification) {
+      await store.update(snapshot => {
+        for (const record of Object.values(snapshot.attempts)) {
+          if (record.routeId !== input.routeId || record.status !== "clarifying" || !record.clarification?.attachments?.length) continue;
+          record.status = "uncertain";
+          delete record.clarification;
+          if (snapshot.context.clarification?.routeId === input.routeId) delete snapshot.context.clarification;
+        }
+      });
+    }
+    const managedDefault = hasAttachments ? undefined : await this.tryDefaultManagement(input.text);
+    if (managedDefault) return managedDefault;
     const turnId = `hub-${randomUUID()}`;
     const attempt = await store.recordAttempt({
       routeId: input.routeId,
       messageId: input.messageId,
+      attachmentTurn: hasAttachments,
       turnId,
     });
     if (!attempt.created) return this.replayReply(attempt.record);
@@ -168,6 +183,11 @@ export class RouterCoordinator {
       return reason;
     }
 
+    if (hasAttachments && plan.kind !== "dispatch" && plan.kind !== "ask" && plan.kind !== "none") {
+      const reply = "带附件的消息只支持投递工作会话. 请单独发送审核或管理指令, 附件未派发.";
+      await this.finish(key, "failed", undefined, reply, input.text, "failed");
+      return reply;
+    }
     if (plan.kind === "review") {
       let reply = REVIEW_CLARIFY;
       if (this.options.reviews) {
@@ -205,7 +225,7 @@ export class RouterCoordinator {
     const label = formatSession(target);
     await this.setAttemptTarget(key, target.sessionId, label, turnId);
     try {
-      const reply = await this.deliverOnce(target, message, label);
+      const reply = await this.deliverOnce(target, message, label, input.attachments);
       await this.finish(key, "delivered", label, undefined, input.text, "delivered", reply);
       return reply;
     } catch (error) {
@@ -240,11 +260,18 @@ export class RouterCoordinator {
       ? snapshot.sessions[decision.sessionId] : undefined;
     if (decision?.kind === "dispatch" && decision.message?.trim() && chosen && chosen.sessionId !== routerSessionId &&
         (!address || explicit?.sessionId === chosen.sessionId)) {
+      if (input.attachments?.length && (!explicitWork(input.text, chosen) || !address)) {
+        return this.saveClarification(key, input.text, "请确认微信附件的接收会话:", [formatSession(chosen)],
+          [chosen.sessionId], decision.message, input.attachments);
+      }
       return this.deliverExplicit(input, key, turnId, chosen, decision.message);
     }
 
     const ask = decision?.kind === "ask" ? decision : undefined;
-    if (!ask?.message?.trim()) {
+    // 纯附件只有适配器生成的占位文案, 即使模型仅给出候选也应保留待选附件.
+    const placeholder = input.attachments?.length && (input.text === "请查看这张图片。" || input.text === "请查看这条微信消息附带的内容。");
+    const message = ask?.message?.trim() || (placeholder && ask ? input.text : undefined);
+    if (!message) {
       const question = ask?.question ?? "目标会话不明确或缺少有效正文, 请补充目标和要发送的内容。";
       await this.finish(key, "failed", undefined, "未形成可投递的决策", input.text, "failed", question);
       return question;
@@ -257,7 +284,7 @@ export class RouterCoordinator {
       .filter(session => session && session.sessionId !== routerSessionId)
       .map(session => ({ sessionId: session.sessionId, label: formatSession(session) }));
     return this.saveClarification(key, input.text, ask?.question ?? "目标会话不明确, 请选择工作会话:",
-      candidates.map(entry => entry.label), candidates.map(entry => entry.sessionId), ask.message);
+      candidates.map(entry => entry.label), candidates.map(entry => entry.sessionId), message, input.attachments);
   }
 
   /**
@@ -627,7 +654,7 @@ export class RouterCoordinator {
    * @param label 目标标签。
    * @returns 最终回复。
    */
-  private async deliverOnce(session: SessionIndexRecord, text: string, label: string): Promise<string> {
+  private async deliverOnce(session: SessionIndexRecord, text: string, label: string, attachments?: RouterCoordinateInput["attachments"]): Promise<string> {
     return this.withLock(`target:${session.sessionId}`, async () => {
       let owner = await this.options.workerManager.getAvailableOwner?.(session.sessionId);
       if (!owner) {
@@ -640,13 +667,13 @@ export class RouterCoordinator {
       if (!owner || owner.state === "running") {
         throw new RouterPromptError("目标会话忙碌或已离线, 本轮未派发, 不会自动重投。");
       }
-      const reply = await this.options.smartRouter.promptWithFallback(
-        session.sessionId,
-        text,
-        owner.instanceId,
-        false,
-        false,
-      );
+      const instanceId = owner.instanceId;
+      const dispatch = (prompt: string, media?: import("../gateway/inbound-images.ts").PromptMedia) =>
+        this.options.smartRouter.promptWithFallback(session.sessionId, prompt, instanceId, false, false, media);
+      if (attachments?.length && !this.options.attachmentService) throw new RouterPromptError("附件服务不可用, 未派发.");
+      const reply = attachments?.length
+        ? await this.options.attachmentService!.run(text, attachments, dispatch)
+        : await dispatch(text);
       return `[${label}]\n${reply}`;
     });
   }
@@ -694,6 +721,7 @@ export class RouterCoordinator {
     candidates: string[],
     candidateSessionIds: string[],
     message: string,
+    attachments?: RouterCoordinateInput["attachments"],
   ): Promise<string> {
     const now = new Date().toISOString();
     await this.options.store.update((snapshot) => {
@@ -711,6 +739,7 @@ export class RouterCoordinator {
       record.status = "clarifying";
       record.updatedAt = now;
       record.clarification = {
+        ...(attachments?.length ? { attachments } : {}),
         question,
         candidates,
         candidateSessionIds,
@@ -760,6 +789,7 @@ export class RouterCoordinator {
     if (!latest?.clarification || !isChoiceOnlyReply(text, latest.clarification.candidates)) {
       return undefined;
     }
+    if (latest.clarification.attachments?.length && !/^(?:选|选择|第)?\s*#?\d{1,5}\s*(?:个|项|号)?[。!！]?$/u.test(text.trim())) return undefined;
     const choice = text.trim().replace(/[。!！]$/u, "");
     let sessionId = matchChoice(choice, latest.clarification.candidates, latest.clarification.candidateSessionIds);
     if (!sessionId && !latest.clarification.candidateSessionIds.length && /^#\d+$/u.test(choice)) {
@@ -819,7 +849,7 @@ export class RouterCoordinator {
         if (status !== "attempted") {
           current.context.summaries.push({
             turnId: record.turnId ?? record.key, routeId: record.routeId, status, target: label, createdAt: now,
-            exchange: summarizeExchange(record.clarification?.originalMessage ?? "", reply, label),
+            exchange: summarizeExchange(record.clarification?.originalMessage ?? "", record.clarification?.attachments?.length ? undefined : reply, label),
           });
         }
       });
@@ -832,7 +862,7 @@ export class RouterCoordinator {
     await settle("attempted");
     let result: string;
     try {
-      result = await this.deliverOnce(session, message, label);
+      result = await this.deliverOnce(session, message, label, record.clarification?.attachments);
     } catch (error) {
       const reason = describeFailure(error);
       await settle("failed", reason);
@@ -885,7 +915,7 @@ export class RouterCoordinator {
           turnId: record.turnId ?? key,
           status: summaryStatus,
           routeId: record.routeId,
-          exchange: summarizeExchange(originalMessage, reply, targetLabel),
+          exchange: summarizeExchange(originalMessage, record.attachmentTurn ? undefined : reply, targetLabel),
           ...(targetLabel ? { target: targetLabel } : {}),
           createdAt: now,
         },

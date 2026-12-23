@@ -44,6 +44,9 @@ export async function readRecentTopics(sessionFile: string): Promise<string[]> {
         if (message?.role !== "user") continue;
         const answer = reply;
         reply = undefined;
+        // 不把附件轮次的转写、文件路径和模型复述送回路由模型.
+        if (Array.isArray(message.content) && message.content.some((part: { type?: string }) => part?.type === "image")) continue;
+        if (JSON.stringify(message.content ?? "").includes("[微信附件：")) continue;
         const topic = excerpt(message.content, false);
         if (!topic) continue;
         if (answer) replies++;

@@ -10,6 +10,9 @@ import { buildRouterTurnEnvelope } from "../src/router/intent-router.ts";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
 import type { RouterEnvelopeContext } from "../src/router/intent-router.ts";
 import { readRecentTopics } from "../src/router/session-topics.ts";
+import { InboundAttachmentService } from "../src/gateway/inbound-attachments.ts";
+import type { PromptMedia } from "../src/gateway/inbound-images.ts";
+import { TEST_PNG } from "./fixtures/test-png.ts";
 import { RouterCoordinator } from "../src/router/router-coordinator.ts";
 import { RouterPromptError, type RouterPlan, SmartRouterService } from "../src/router/smart-router-service.ts";
 import { RouterTurnStore } from "../src/router/router-turn-store.ts";
@@ -43,6 +46,8 @@ function session(sessionId: string, publicIndex: number, name: string): Session 
 }
 
 interface EnvironmentOptions {
+  download?: () => Promise<Buffer>;
+  onMedia?: (media?: PromptMedia) => void;
   plan?: RouterPlan;
   defaultTarget?: string;
   failTarget?: boolean;
@@ -120,7 +125,8 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
       contexts.push(context);
       return plan;
     },
-    promptWithFallback: async (sessionId: string, message: string, instanceId?: string) => {
+    promptWithFallback: async (sessionId: string, message: string, instanceId?: string, _router?: boolean, _retry?: boolean, media?: PromptMedia) => {
+      options.onMedia?.(media);
       targetPrompts.push({ sessionId, message, instanceId });
       if (options.failTarget) {
         throw new RouterPromptError("模型调用失败: 执行结果未确认, 不会自动重投。");
@@ -163,6 +169,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   const deps = {
     ...(options.review ? { reviews } : {}),
     smartRouter: fakeService as unknown as SmartRouterService,
+    attachmentService: new InboundAttachmentService(directory, options.download ?? (async () => TEST_PNG)),
     store,
     registry: registry as never,
     workerManager: workerManager as never,
@@ -225,6 +232,85 @@ test("微信审核通知重启后可见, 即使模型误派或保存候选也不
   await router.coordinate({ routeId: "wx", messageId: "task", text: "让短链那个会话继续排查" });
   assert.equal(env.targetPrompts.length, 1);
   assert.equal((await env.reviews.get(env.row.reviewId)).status, "pending");
+});
+
+test("附件澄清只交给确认目标, 重启后仍可确认, 重放不下载, 路由模型看不到引用和语音", async t => {
+  let downloads = 0;
+  const env = await createEnvironment(t, {
+    plan: { kind: "ask", decision: { kind: "ask", question: "选哪个?", candidates: ["#12", "#7"], message: "看图", turnId: "t", createdAt: 1 } },
+    download: async () => { downloads++; return TEST_PNG; },
+    onMedia: media => assert.deepEqual(media?.images[0]?.data, TEST_PNG),
+  });
+  const input = { routeId: "wx", messageId: "a", text: "看图", attachments: [
+    { kind: "image" as const, media: { query: "secret-query" } },
+    { kind: "voice" as const, transcript: "示例转写" },
+  ] };
+  await env.coordinator.coordinate(input);
+  assert.equal(downloads, 0);
+  const envelope = buildRouterTurnEnvelope("t", input.text, "business", env.contexts[0]);
+  assert.match(envelope, /image, voice/);
+  assert.doesNotMatch(envelope, /secret-query|示例转写/);
+  const answer = { routeId: "wx", messageId: "b", text: "2" };
+  await env.createCoordinator().coordinate(answer);
+  await env.createCoordinator().coordinate(answer);
+  await env.createCoordinator().coordinate(input);
+  assert.equal(downloads, 1);
+  assert.equal(env.targetPrompts.length, 1);
+  assert.equal(env.targetPrompts[0].sessionId, "daily");
+  assert.match(env.targetPrompts[0].message, /示例转写/);
+  await env.history.replied("wx", "b", "示例转写");
+  assert.doesNotMatch(JSON.stringify(await env.store.read()), /目标会话已完成处理/);
+  assert.doesNotMatch(JSON.stringify(await env.store.read()), /secret-query|示例转写/);
+});
+
+test("附件没有明确索引时需确认, 新话题使旧附件失效, 索引冲突不下载", async t => {
+  let downloads = 0;
+  const env = await createEnvironment(t, { plan: dispatch("shortlink", "看图"), download: async () => { downloads++; return TEST_PNG; } });
+  const input = { routeId: "wx", messageId: "a", text: "看图", attachments: [{ kind: "image" as const, media: { query: "secret-query" } }] };
+  assert.match(await env.coordinator.coordinate(input), /确认/);
+  env.setPlan({ kind: "none", intentHint: "business" });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "b", text: "新话题" });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "c", text: "1" });
+  env.setPlan(dispatch("shortlink", "看图"));
+  await env.coordinator.coordinate({ ...input, messageId: "d", text: "#7 看图" });
+  assert.equal(downloads, 0);
+  await env.coordinator.coordinate({ ...input, messageId: "e", text: "#12 看图" });
+  assert.equal(downloads, 1);
+  assert.equal(env.targetPrompts.length, 1);
+  assert.equal(env.targetPrompts[0].sessionId, "shortlink");
+});
+
+test("纯图片询问只返回候选时仍保存附件, 过期后不下载", async t => {
+  let downloads = 0;
+  const env = await createEnvironment(t, {
+    download: async () => { downloads++; return TEST_PNG; },
+    plan: { kind: "ask", decision: { kind: "ask", question: "请选", candidates: ["#12"], turnId: "t", createdAt: 1 } },
+  });
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "photo", text: "请查看这张图片。",
+    attachments: [{ kind: "image", media: { query: "example" } }] });
+  await env.store.update(snapshot => {
+    const choice = snapshot.attempts[RouterTurnStore.keyFor("wx", "photo")].clarification!;
+    assert.equal(choice.attachments?.length, 1);
+    choice.createdAt = new Date(0).toISOString();
+  });
+  env.setPlan({ kind: "none", intentHint: "business" });
+  await env.createCoordinator().coordinate({ routeId: "wx", messageId: "later", text: "1" });
+  assert.equal(downloads, 0);
+  assert.equal(env.targetPrompts.length, 0);
+});
+
+test("附件无法读取时不发送裸正文, 审核反馈带附件不能续接", async t => {
+  const env = await createEnvironment(t, { plan: dispatch("shortlink", "读附件"), download: async () => { throw new Error("私密地址"); } });
+  const input = { routeId: "wx", messageId: "a", text: "#12 读附件", attachments: [{ kind: "file" as const, media: { query: "example" } }] };
+  const reply = await env.coordinator.coordinate(input);
+  assert.match(reply, /无法读取/);
+  assert.doesNotMatch(reply, /私密地址/);
+  assert.equal(env.targetPrompts.length, 0);
+  const review = await reviewFixture(t);
+  review.plan();
+  await review.coordinator.coordinate({ ...input, text: correction });
+  assert.equal(review.continued.length, 0);
+  assert.equal(review.targetPrompts.length, 0);
 });
 
 test("自然语言修改只续接审核来源一次, 即使消息重复或其他路由猜到编号", async t => {

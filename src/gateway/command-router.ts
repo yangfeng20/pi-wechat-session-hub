@@ -104,6 +104,15 @@ export class GatewayAuthorizationError extends Error {
   }
 }
 
+/** 命令和附件必须分开发送, 在即时控制和持久队列恢复前统一检查. */
+function parseInboundCommand(message: Pick<GatewayInboundMessage, "text" | "attachments">) {
+  const command = parseGatewayCommand(message.text);
+  if (message.attachments?.length && command.kind !== "prompt") {
+    throw new GatewayCommandParseError("附件与命令请分开发送, 本次未执行.");
+  }
+  return command;
+}
+
 /**
  * 将授权消息路由到管理命令或当前 Pi session, 并经 durable queue 按 route FIFO 处理。
  */
@@ -223,7 +232,7 @@ export class GatewayCommandRouter {
 
     let command;
     try {
-      command = parseGatewayCommand(message.text);
+      command = parseInboundCommand(message);
     } catch (error) {
       if (!(error instanceof GatewayCommandParseError)) {
         throw error;
@@ -301,7 +310,7 @@ export class GatewayCommandRouter {
 
     let command;
     try {
-      command = parseGatewayCommand(message.text);
+      command = parseInboundCommand(message);
     } catch (error) {
       if (!(error instanceof GatewayCommandParseError)) {
         throw error;
@@ -634,7 +643,7 @@ export class GatewayCommandRouter {
     }
     let originalCommand;
     try {
-      originalCommand = parseGatewayCommand(target.text);
+      originalCommand = parseInboundCommand(target);
     } catch {
       originalCommand = undefined;
     }
@@ -1196,7 +1205,7 @@ export class GatewayCommandRouter {
         return "路由入口未就绪, 未投递消息。请用 /router on 恢复。";
       }
       if (!this.routerCoordinator || !messageId) return "缺少路由协调器或消息标识, 未投递消息。";
-      return this.routerCoordinator.coordinate({ routeId, messageId, text, receivedAt });
+      return this.routerCoordinator.coordinate({ routeId, messageId, text, receivedAt, attachments });
     }
     if (!binding) {
       return "当前没有活动会话。请先使用 /new --project <alias> 创建后台会话, 再用 /resume <索引> 切换。";
@@ -1354,13 +1363,18 @@ export class GatewayCommandRouter {
     config: ManagerConfiguration,
   ): Promise<string> {
     await this.history?.received(routeId, item.text, item.messageId, item.receivedAt).catch(() => undefined);
-    const reviewReply = await this.handleReviewInbound(routeId, item.receivedAt, item.text);
+    const selector = item.attachments?.length ? reviewSelector(item.text) : undefined;
+    if (selector !== undefined && (!selector || /^\d+$/u.test(selector) ||
+        this.reviewService && matchReview(await this.reviewService.listPending(), item.text))) {
+      return "带附件的消息不能作为审核决定. 请单独发送文字审核回复, 附件未投递.";
+    }
+    const reviewReply = item.attachments?.length ? undefined : await this.handleReviewInbound(routeId, item.receivedAt, item.text);
     if (reviewReply !== undefined) {
       return reviewReply;
     }
     let command;
     try {
-      command = parseGatewayCommand(item.text);
+      command = parseInboundCommand(item);
     } catch (error) {
       if (error instanceof GatewayCommandParseError) {
         return error.message;

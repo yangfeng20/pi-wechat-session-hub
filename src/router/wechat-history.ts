@@ -1,6 +1,6 @@
 import type { ReviewRecord } from "../review/types.ts";
 import type { ReviewService } from "../review/service.ts";
-import type { RouterTurnStore } from "./router-turn-store.ts";
+import { RouterTurnStore } from "./router-turn-store.ts";
 import { excerpt } from "./session-topics.ts";
 
 export type ReviewRef = Pick<ReviewRecord, "reviewId" | "version">;
@@ -25,6 +25,11 @@ export class WechatHistory {
       text: review ? "审核通知" : excerpt(text.replace(/\s+/gu, " "), true), source: excerpt(source, false) });
   }
 
+  async replied(routeId: string, messageId: string, text: string): Promise<void> {
+    await this.record({ routeId, at: new Date().toISOString(), kind: "reply",
+      text: excerpt(text.replace(/\s+/gu, " "), true) }, RouterTurnStore.keyFor(routeId, messageId));
+  }
+
   async received(routeId: string, text: string, messageId: string, at: string): Promise<void> {
     await this.record({ routeId, at, kind: "user", messageId, text: excerpt(text, false) });
   }
@@ -37,9 +42,10 @@ export class WechatHistory {
       e.review?.reviewId === item.reviewId && e.review.version === item.version && Date.parse(e.at) <= Date.parse(receivedAt));
   }
 
-  private async record(event: WechatEvent): Promise<void> {
+  private async record(event: WechatEvent, replyKey?: string): Promise<void> {
     if (this.enabled && !await this.enabled(event.routeId)) return;
-    await this.store.update(({ context }) => {
+    await this.store.update(({ context, attempts }) => {
+      if (replyKey && attempts[replyKey]?.attachmentTurn) event.text = "附件消息已回复";
       const events = context.events ?? [];
       if (event.messageId && events.some(e => e.routeId === event.routeId && e.messageId === event.messageId)) return;
       context.events = [...events, event].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-80);

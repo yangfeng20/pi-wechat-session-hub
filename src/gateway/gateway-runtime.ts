@@ -263,7 +263,11 @@ export class GatewayRuntime extends EventEmitter {
         workerManager: gatewayWorkerManager,
         onSessionStopped: (session) => lifecycleCoordinator.recordManualStop(session),
       });
+      const downloader = new IlinkMediaDownloader(options.fetcher);
+      const attachmentService = new InboundAttachmentService(dataDirectory, (attachment, maxBytes) =>
+        downloader.download(attachment, maxBytes));
       const routerCoordinator = new RouterCoordinator({
+        attachmentService,
         smartRouter, store: routerStore, registry, workerManager: gatewayWorkerManager,
         configStore: options.configStore, sessionLifecycle, reviews: reviewService,
       });
@@ -272,10 +276,8 @@ export class GatewayRuntime extends EventEmitter {
         new IlinkCursorStore(join(dataDirectory, "ilink-sync.json"), lease),
         { authorizedUserId: config.wechat.authorizedUserId },
       );
-      const downloader = new IlinkMediaDownloader(options.fetcher);
       const router = new GatewayCommandRouter({
-        attachmentService: new InboundAttachmentService(dataDirectory, (attachment, maxBytes) =>
-          downloader.download(attachment, maxBytes)),
+        attachmentService,
         configStore: options.configStore,
         projectService: options.projectService,
         workerManager: gatewayWorkerManager,
@@ -292,7 +294,7 @@ export class GatewayRuntime extends EventEmitter {
         history,
         replySink: async (routeId, messageId, reply, replyContext) => {
           await channel!.sendReply(routeId, messageId, reply, replyContext);
-          await history.sent(routeId, reply, "reply").catch(() => undefined);
+          await history.replied(routeId, messageId, reply).catch(() => undefined);
         },
       });
       const runtime = new GatewayRuntime(

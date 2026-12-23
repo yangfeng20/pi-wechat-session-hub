@@ -59,6 +59,7 @@ export type RouterDecision =
 
 /** 路由轮次中路由会话受控协作的状态。 */
 export interface RouterTurnSnapshot {
+  hasAttachments?: boolean;
   turnId: string;
   routerSessionId: string;
   originalMessage: string;
@@ -79,6 +80,7 @@ export interface RouterTurnSnapshot {
 
 /** 发给路由会话的有界上下文摘要。 */
 export interface RouterEnvelopeContext {
+  attachmentKinds?: string[];
   timeline?: string[];
   reviews?: PendingPreview[];
   reviewGuard?: boolean;
@@ -164,6 +166,9 @@ export function buildRouterTurnEnvelope(
     if (summary) lines.push("[HUB_ROUTING_CONTEXT]\n" + summary);
     const pending = reviewPrompt(context.reviews ?? [], !!context.unshownReviews);
     if (pending) lines.push(pending);
+  }
+  if (context?.attachmentKinds?.length) {
+    lines.push(`微信附件类型: ${context.attachmentKinds.join(", ")}. 你看不到内容. 只可分派或询问目标, 不得审核、管理会话或模型. 目标不明用 router_ask_user, 保留待发正文. 附件由 Hub 交给工作会话.`);
   }
   lines.push(`初步意图: ${intentHint}`, `原始用户消息: ${originalMessage}`);
   return lines.join("\n\n");
