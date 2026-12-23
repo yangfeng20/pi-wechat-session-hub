@@ -3,6 +3,7 @@ import type { ConfigurationStore } from "../config/store.ts";
 import type { ManagerConfiguration } from "../config/types.ts";
 import { ProjectService } from "../projects/project-service.ts";
 import type { ManagerRegistry } from "../registry/manager-registry.ts";
+import { readSessionActivity, type SessionActivity } from "../lifecycle/session-activity.ts";
 import type { RouteRecord, RouterStateRecord, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
 import { BackgroundWorkerManagerError } from "../runtime/background-worker-manager.ts";
 import type { GatewayWorkerService } from "../runtime/gateway-worker-manager.ts";
@@ -184,22 +185,20 @@ export class SmartRouterService {
    */
   async status(): Promise<{
     mode: "direct" | "smart";
-    routerSession?: SessionIndexRecord;
-    defaultTargetSession?: SessionIndexRecord;
-    directSession?: SessionIndexRecord;
+    routerSession?: SessionIndexRecord & SessionActivity;
+    defaultTargetSession?: SessionIndexRecord & SessionActivity;
+    directSession?: SessionIndexRecord & SessionActivity;
   }> {
     const snapshot = await this.registry.readSnapshot();
+    const { mode, routerSessionId, defaultTargetSessionId, directSessionId } = snapshot.router;
+    const activity = await readSessionActivity(snapshot, Object.values(snapshot.sessions));
+    const describe = (id: string) => ({ ...snapshot.sessions[id], ...activity.get(id) });
     return {
-      mode: snapshot.router.mode,
-      ...(snapshot.router.routerSessionId && snapshot.sessions[snapshot.router.routerSessionId]
-        ? { routerSession: snapshot.sessions[snapshot.router.routerSessionId] }
-        : {}),
-      ...(snapshot.router.defaultTargetSessionId && snapshot.sessions[snapshot.router.defaultTargetSessionId]
-        ? { defaultTargetSession: snapshot.sessions[snapshot.router.defaultTargetSessionId] }
-        : {}),
-      ...(snapshot.router.directSessionId && snapshot.sessions[snapshot.router.directSessionId]
-        ? { directSession: snapshot.sessions[snapshot.router.directSessionId] }
-        : {}),
+      mode,
+      ...(routerSessionId && snapshot.sessions[routerSessionId] ? { routerSession: describe(routerSessionId) } : {}),
+      ...(defaultTargetSessionId && snapshot.sessions[defaultTargetSessionId]
+        ? { defaultTargetSession: describe(defaultTargetSessionId) } : {}),
+      ...(directSessionId && snapshot.sessions[directSessionId] ? { directSession: describe(directSessionId) } : {}),
     };
   }
 

@@ -586,6 +586,8 @@ Hub 只管理 `allowedProjectRoots` 内的会话, 且不扫描本机其他 sessi
 
 ## 开发与验证
 
+**会话状态约定**: 微信命令和智能路由工具统一使用 `readSessionActivity`. `active` 只表示在线, 执行状态看 `runtimeState`. 新增状态时同步检查 `/watch`、`/sessions`、`/status`、`router_list_sessions`、`router_status` 和后台回收保护, 不用展示状态替代回收前的安全复核.
+
 ```bash
 npm install
 npm run typecheck

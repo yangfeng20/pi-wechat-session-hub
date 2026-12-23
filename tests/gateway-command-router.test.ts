@@ -173,7 +173,7 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
       text: "/sessions --project demo --state all",
     });
     assert.equal(sessionList.state, "completed");
-    assert.match(sentReplies.at(-1)?.text ?? "", /\| 1 \| 调查应用错误（当前） \| 后台 \| 活跃 \|/);
+    assert.match(sentReplies.at(-1)?.text ?? "", /\| 1 \| 调查应用错误（当前） \| 后台 \| 空闲 \|/);
 
     const help = await router.receive({
       messageId: "wx-help-1",
@@ -747,7 +747,7 @@ test("/sessions 一页展示全部匹配会话并标记当前 route", async () =
     assert.equal(reply.split("\n").filter((line) => /^\| \d+ \|/.test(line)).length, 6);
     assert.match(
       reply,
-      new RegExp(`\\| ${indexedUnnamedSession.publicIndex} \\| ${firstUserMessage}（当前） \\| 后台 \\| 活跃 \\|`),
+      new RegExp(`\\| ${indexedUnnamedSession.publicIndex} \\| ${firstUserMessage}（当前） \\| 后台 \\| 空闲 \\|`),
     );
     // 项目名不逐行重复, 改为汇总在表格下方。
     assert.match(reply, /项目：测试项目/);
@@ -1407,7 +1407,7 @@ test("/sessions 输出使用 markdown 块级结构, 避免单换行被渲染器�
       .filter((line) => /^\| \d+ \|/.test(line));
     assert.equal(dataRows.length, 3, "每个会话应各自成为一行表格数据");
     for (const line of dataRows) {
-      assert.match(line, /^\| \d+ \| .+ \| (前台|后台) \| (活跃|等待首条记录|已保存) \|$/);
+      assert.match(line, /^\| \d+ \| .+ \| (前台|后台) \| (空闲|运行中|等待首条记录|已保存) \|$/);
     }
     assert.match(reply, /\| 索引 \| 标题 \| 模式 \| 状态 \|/, "表头应固定为四列");
     assert.match(reply, /\| --- \| --- \| --- \| --- \|/, "表格需要分隔行");
@@ -1612,6 +1612,10 @@ test("/watch 总览运行、错误与空闲会话, /last 显示真实 429 错误
     assert.match(agents, /🟣 子代理运行中 ×3/);
     assert.match(agents, /🔴 错误/);
     assert.doesNotMatch(agents.split("\n")[0], /\d 空闲/);
+    await router.receive({ messageId: "agents-list", senderId: "wx-watch-route", text: "/sessions --state active" });
+    assert.match(replies.at(-1) ?? "", /运行会话 .*🟣 子代理运行中 ×3/);
+    await router.receive({ messageId: "agents-status", senderId: "wx-watch-route", text: "/status" });
+    assert.match(replies.at(-1) ?? "", /后台 · 🟣 子代理运行中 ×1/);
     await saveRun("child", { state: "complete" });
     await saveRun("parallel", { state: "failed" });
     await router.receive({ messageId: "watch-done", senderId: "wx-watch-route", text: "/watch" });

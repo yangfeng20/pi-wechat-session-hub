@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GatewayRuntime } from "../src/gateway/gateway-runtime.ts";
@@ -53,6 +53,9 @@ function createService(promptImpl: (message: string) => Promise<string>) {
 
 test("路由意图规则区分 Hub 元问题和业务问题", () => {
   assert.equal(classifyRouterIntent("当前有哪些活跃会话？"), "router_direct");
+  assert.equal(classifyRouterIntent("现在还有哪些任务在跑？"), "router_direct");
+  assert.equal(classifyRouterIntent("现在有几个子代理在运行"), "router_direct");
+  assert.equal(classifyRouterIntent("排查现在有哪些任务在跑"), "business");
   assert.equal(classifyRouterIntent("微信智能路由会话，推送到github吧。"), "business");
   assert.equal(classifyRouterIntent("查看当前路由状态"), "router_direct");
   assert.equal(classifyRouterIntent("帮我通过今天的日报"), "router_direct");
@@ -128,6 +131,52 @@ function createDecisionService(promptImpl: (message: string, service: SmartRoute
   );
   return { service };
 }
+
+test("路由列表和状态共用执行状态, 保留在线筛选并区分主会话与子代理", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hub-router-activity-"));
+  const previous = process.env.PI_SUBAGENTS_TEMP_ROOT;
+  process.env.PI_SUBAGENTS_TEMP_ROOT = root;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+    else process.env.PI_SUBAGENTS_TEMP_ROOT = previous;
+    await rm(root, { recursive: true, force: true });
+  });
+  const dir = join(root, "async-subagent-runs", "child");
+  await mkdir(dir, { recursive: true });
+  const target = { ...routerSession, sessionId: "work", sessionFile: join(root, "work.jsonl") };
+  await writeFile(join(dir, "status.json"), JSON.stringify({
+    sessionId: target.sessionFile, pid: process.pid, state: "running", mode: "single",
+  }));
+  const offline = { ...target, sessionId: "saved", sessionFile: "saved.jsonl", state: "saved" };
+  const entries = [routerSession, target, offline];
+  const worker = { sessionId: "work", state: "idle" };
+  const registry = { readSnapshot: async () => ({
+    router: { mode: "smart", routerSessionId: "router-1", defaultTargetSessionId: "work", directSessionId: "saved" },
+    sessions: Object.fromEntries(entries.map(entry => [entry.sessionId, entry])),
+    instances: [{ sessionId: "router-1", state: "running" }, worker, { sessionId: "work", state: "stale" }],
+  }) };
+  const smartRouter = new SmartRouterService({} as never, {} as never, registry as never, {} as never);
+  const query = (operation: string) => GatewayRuntime.prototype.handleExtensionRequest.call({
+    smartRouter, registry, gatewayWorkerManager: { listSessions: async () => entries },
+  } as never, { operation, sourceSessionId: "router-1" });
+  const list = await query("router_sessions") as { activeCount: number; sessions: Record<string, unknown>[] };
+  assert.equal(list.activeCount, 2);
+  assert.equal(list.sessions.length, 2);
+  assert.equal(list.sessions[0].isRouterSession, true);
+  assert.equal(list.sessions[1].state, "active");
+  assert.equal(list.sessions[1].active, true);
+  assert.equal(list.sessions[1].runtimeState, "subagent_running");
+  assert.equal(list.sessions[1].workerState, "idle");
+  assert.equal(list.sessions[1].subagentCount, 1);
+  const status = await query("router_status") as Awaited<ReturnType<typeof smartRouter.status>>;
+  assert.equal(status.routerSession?.runtimeState, "running");
+  assert.equal(status.defaultTargetSession?.runtimeState, "subagent_running");
+  assert.equal(status.directSession?.runtimeState, "offline");
+  worker.state = "running";
+  const both = await smartRouter.status();
+  assert.equal(both.defaultTargetSession?.runtimeState, "running");
+  assert.equal(both.defaultTargetSession?.subagentCount, 1);
+});
 
 test("活跃会话超过 50 个仍能读取最后一个的近期问答, 不混入入口和离线会话", async t => {
   const dir = await mkdtemp(join(tmpdir(), "hub-active-"));

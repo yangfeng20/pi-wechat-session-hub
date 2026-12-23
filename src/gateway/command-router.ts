@@ -46,7 +46,7 @@ import {
   type SessionHealth,
   type TurnFailure,
 } from "./turn-health.ts";
-import { readSubagentActivity } from "../lifecycle/subagent-activity.ts";
+import { formatSessionActivity, readSessionActivity, type SessionActivity } from "../lifecycle/session-activity.ts";
 
 export type InboundGatewayMessage = GatewayInboundMessage;
 
@@ -859,11 +859,7 @@ export class GatewayCommandRouter {
   ): Promise<string> {
     const snapshot = await this.registry.readSnapshot();
     const currentRouteSessionId = snapshot.routes[routeId]?.sessionId;
-    const activeSessionIds = new Set(
-      Object.values(snapshot.instances)
-        .filter((instance) => instance.state !== "stale" && instance.state !== "stopping")
-        .map((instance) => instance.sessionId),
-    );
+    const activity = await readSessionActivity(snapshot, Object.values(snapshot.sessions));
     const sessions = Object.values(snapshot.sessions)
       .filter((session) => !projectAlias || session.projectAlias === projectAlias)
       .filter((session) => {
@@ -871,10 +867,10 @@ export class GatewayCommandRouter {
           return true;
         }
         if (state === "active") {
-          return activeSessionIds.has(session.sessionId);
+          return activity.isActive(session.sessionId);
         }
         if (state === "default") {
-          return activeSessionIds.has(session.sessionId) || session.state === "saved";
+          return activity.isActive(session.sessionId) || session.state === "saved";
         }
         return session.state === state;
       })
@@ -893,10 +889,11 @@ export class GatewayCommandRouter {
       ? `当前微信路由：#${currentRouteSession.publicIndex ?? "?"}`
       : undefined;
     const rows = displaySessions.map(({ session, title }) => {
-      const status = activeSessionIds.has(session.sessionId)
-        ? session.state === "pending" ? "等待首条记录" : "活跃"
-        : session.state === "pending" ? "等待首条记录" : "已保存";
-      const mode = activeSessionIds.has(session.sessionId) && session.mode === "ui" ? "前台" : "后台";
+      const current = activity.get(session.sessionId);
+      const status = session.state === "pending" && !current.subagentCount && current.workerState !== "running"
+        ? "等待首条记录"
+        : current.workerState === "offline" ? "已保存" : formatSessionActivity(current);
+      const mode = current.active && session.mode === "ui" ? "前台" : "后台";
       // 表头已明确写有“索引”, 单元格内不必再加 # 前缀; 该值可直接用于 /resume。
       const index = String(session.publicIndex ?? "?");
       const markedTitle = currentRouteSessionId === session.sessionId
@@ -942,14 +939,6 @@ export class GatewayCommandRouter {
    */
   private async formatWatch(all: boolean, config: ManagerConfiguration): Promise<string> {
     const snapshot = await this.registry.readSnapshot();
-    const workersBySession = new Map<string, WorkerInstanceRecord>();
-    for (const worker of Object.values(snapshot.instances)) {
-      const previous = workersBySession.get(worker.sessionId);
-      if (!previous || (previous.state === "stale" && worker.state !== "stale")) {
-        workersBySession.set(worker.sessionId, worker);
-      }
-    }
-
     const sessions = Object.values(snapshot.sessions)
       .sort((left, right) => right.lastActivityAt.localeCompare(left.lastActivityAt));
     if (sessions.length === 0) {
@@ -957,11 +946,11 @@ export class GatewayCommandRouter {
     }
 
     const nowMs = Date.now();
-    const { counts } = await readSubagentActivity(sessions.filter(session => workersBySession.has(session.sessionId)));
-    const healthRows: Array<SessionHealth & { title: string; projectName: string; question?: string; agents: number }> =
+    const activity = await readSessionActivity(snapshot, sessions);
+    const healthRows: Array<SessionHealth & { title: string; projectName: string; question?: string; activity: SessionActivity }> =
       await Promise.all(
         sessions.map(async (session) => {
-          const worker = workersBySession.get(session.sessionId);
+          const worker = activity.workers.get(session.sessionId);
           const failure = await readLatestFailure(session.sessionFile);
           const { state } = evaluateHealth(session, worker, failure, nowMs);
           const title = normalizeSessionTitle(watchUserText(session.name ?? ""));
@@ -978,7 +967,7 @@ export class GatewayCommandRouter {
             state,
             ...(failure ? { failure } : {}),
             title,
-            agents: counts.get(session.sessionId) ?? 0,
+            activity: activity.get(session.sessionId),
             projectName,
             ...(question ? { question } : {}),
           };
@@ -995,8 +984,8 @@ export class GatewayCommandRouter {
     const runningCount = openRows.filter((row) => row.state === "running").length;
     const startingCount = openRows.filter((row) => row.state === "starting").length;
     const stoppingCount = openRows.filter((row) => row.state === "stopping").length;
-    const agentCount = openRows.filter(row => row.state === "idle" && row.agents > 0).length;
-    const idleCount = openRows.filter(row => row.state === "idle" && !row.agents).length;
+    const agentCount = openRows.filter(row => row.state === "idle" && row.activity.runtimeState === "subagent_running").length;
+    const idleCount = openRows.filter(row => row.state === "idle" && row.activity.runtimeState !== "subagent_running").length;
     const errorCount = visibleRows.filter((row) => row.state === "error" || row.state === "disconnected").length;
 
     const scope = all
@@ -1026,8 +1015,8 @@ export class GatewayCommandRouter {
       const project = escapeMarkdownTableCell(row.title
         ? `${truncateMiddle(row.title, 18)} · ${row.projectName}` : row.projectName);
       let state = formatHealthState(row.state);
-      if (row.agents && row.state === "idle") state = `🟣 子代理运行中 ×${row.agents}`;
-      if (row.agents && row.state === "running") state += ` (+${row.agents})`;
+      if (row.state === "idle" && row.activity.runtimeState === "subagent_running") state = formatSessionActivity(row.activity);
+      if (row.state === "running") state = `🟢 ${formatSessionActivity(row.activity)}`;
       const activity = formatRelativeAge(row.session.lastActivityAt, nowMs);
       return `| ${index} | ${question} | ${project} | ${state} | ${activity} |`;
     });
@@ -1332,8 +1321,9 @@ export class GatewayCommandRouter {
     const sessionTitle = session
       ? `#${session.publicIndex ?? "?"} ${await resolveSessionTitle(session)}`
       : "未绑定";
-    const workerLabel = instance
-      ? `${instance.mode === "ui" ? "前台" : "后台"} · ${formatWorkerState(instance.state)}`
+    const activity = await readSessionActivity(snapshot, session ? [session] : []);
+    const workerLabel = instance && session
+      ? `${instance.mode === "ui" ? "前台" : "后台"} · ${formatSessionActivity(activity.get(session.sessionId))}`
       : "未运行";
     const uiModeLine = this.uiModeCapability
       ? [`| 可见 UI 模式 | ${await this.formatUiModeCapability()} |`]
@@ -1623,29 +1613,6 @@ function formatGatewayState(state: string | undefined): string {
       return "已停止";
     case "lease_lost":
       return "连接异常";
-    default:
-      return "状态未知";
-  }
-}
-
-/**
- * 将 Pi worker 生命周期状态转换为面向微信用户的中文说明.
- *
- * @param state worker 当前状态.
- * @returns 简短的中文状态说明.
- */
-function formatWorkerState(state: string): string {
-  switch (state) {
-    case "starting":
-      return "启动中";
-    case "idle":
-      return "空闲";
-    case "running":
-      return "运行中";
-    case "stopping":
-      return "停止中";
-    case "stale":
-      return "断连待恢复";
     default:
       return "状态未知";
   }

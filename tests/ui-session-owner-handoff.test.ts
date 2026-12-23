@@ -185,7 +185,7 @@ test("TUI 接入微信会话时保留后台 Pi runtime, TUI 退出后 route 返�
     });
     assert.equal(firstList.state, "completed");
     const foregroundListReply = sessionListReplies.at(-1) ?? "";
-    assert.match(foregroundListReply, /\| 1 \| 前后台切换测试（当前） \| 前台 \| 活跃 \|/);
+    assert.match(foregroundListReply, /\| 1 \| 前后台切换测试（当前） \| 前台 \| 空闲 \|/);
     assert.match(foregroundListReply, /项目：测试项目/);
     assert.match(foregroundListReply, /\| 3 \| 后台会话 \| 后台 \| 等待首条记录 \|/);
     const foregroundPrompt = await router.receive({
@@ -212,7 +212,7 @@ test("TUI 接入微信会话时保留后台 Pi runtime, TUI 退出后 route 返�
     });
     assert.equal(secondList.state, "completed");
     const backgroundListReply = sessionListReplies.at(-1) ?? "";
-    assert.match(backgroundListReply, /\| 1 \| 前后台切换测试（当前） \| 后台 \| 活跃 \|/);
+    assert.match(backgroundListReply, /\| 1 \| 前后台切换测试（当前） \| 后台 \| 空闲 \|/);
     assert.match(backgroundListReply, /项目：测试项目/);
     assert.match(backgroundListReply, /\| 3 \| 后台会话 \| 后台 \| 等待首条记录 \|/);
     const backgroundPrompt = await router.receive({

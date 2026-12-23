@@ -28,6 +28,7 @@ import { UiWorkerManager } from "../runtime/ui-worker-manager.ts";
 import { resolveCurrentPiCli, type PiCliInvocation } from "../runtime/pi-cli.ts";
 import { UiWorkerIpcServer } from "./ui-worker-ipc.ts";
 import { WindowsTerminalLauncher } from "./windows-terminal-launcher.ts";
+import { readSessionActivity } from "../lifecycle/session-activity.ts";
 import { readRecentTopics } from "../router/session-topics.ts";
 import { SmartRouterService } from "../router/smart-router-service.ts";
 import { RouterTurnStore } from "../router/router-turn-store.ts";
@@ -387,25 +388,21 @@ export class GatewayRuntime extends EventEmitter {
       this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
       const sessions = await this.gatewayWorkerManager.listSessions();
       const snapshot = await this.registry.readSnapshot();
-      const activeSessionIds = new Set(
-        Object.values(snapshot.instances)
-          .filter((instance) => instance.state !== "stale" && instance.state !== "stopping")
-          .map((instance) => instance.sessionId),
-      );
+      const activity = await readSessionActivity(snapshot, sessions);
       const state = payload.state === "all" || payload.state === "saved" || payload.state === "pending"
         ? payload.state
         : "active";
       const project = typeof payload.project === "string" ? payload.project.trim() : "";
       const query = typeof payload.query === "string" ? payload.query.trim().toLowerCase() : "";
       const limit = clampInteger(payload.limit, state === "active" ? sessions.length : 50, 1, 200);
-      const activeCount = sessions.filter((session) => activeSessionIds.has(session.sessionId)).length;
+      const activeCount = sessions.filter((session) => activity.isActive(session.sessionId)).length;
       const pendingCount = sessions.filter((session) => session.state === "pending").length;
       const savedCount = sessions.filter((session) => session.state === "saved").length;
       const filtered = sessions.filter((session) => {
         if (project && session.projectAlias !== project) {
           return false;
         }
-        if (state === "active" && !activeSessionIds.has(session.sessionId)) {
+        if (state === "active" && !activity.isActive(session.sessionId)) {
           return false;
         }
         if (state === "saved" && session.state !== "saved") {
@@ -431,7 +428,8 @@ export class GatewayRuntime extends EventEmitter {
         projectAlias: session.projectAlias,
         mode: session.mode,
         state: session.state,
-        active: activeSessionIds.has(session.sessionId),
+        ...activity.get(session.sessionId),
+        isRouterSession: session.sessionId === snapshot.router.routerSessionId,
         lastActivityAt: session.lastActivityAt,
       }));
       if (payload.includeRecent === true && sourceSessionId === snapshot.router.routerSessionId) {

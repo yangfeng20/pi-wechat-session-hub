@@ -148,7 +148,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "router_status",
     label: "查看路由状态",
-    description: "智能路由专用: 查看当前智能路由模式、路由入口会话和默认工作目标。",
+    description: "智能路由专用: 查看当前智能路由模式、路由入口会话和默认工作目标, 包含主会话状态和子代理运行数量.",
     promptSnippet: "Get Hub smart router status",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
@@ -162,7 +162,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "router_list_sessions",
     label: "列出可路由会话",
-    description: "智能路由专用: 列出可用 Pi 会话及其项目、名称和状态, 与 /sessions 语义一致。默认只返回活跃会话; 查找历史会话时传 state='all' 或 query。",
+    description: "智能路由专用: 列出可用 Pi 会话及其项目、名称和状态, 与 /sessions 语义一致. active 仅表示在线, workerState 是主进程状态, runtimeState 是综合执行状态, subagentCount 是运行中子代理数. 默认只返回活跃会话; 查找历史会话时传 state='all' 或 query。",
     promptSnippet: "List available sessions for routing",
     parameters: Type.Object({
       state: Type.Optional(Type.Union([
