@@ -20,6 +20,8 @@ export interface SessionModelRecord {
   currentVerified: boolean;
   verifiedFallback?: WorkerModel;
   defaultModel?: WorkerModel;
+  /** 手动指定的入口模型优先于配置, 自动切换不覆盖该选择. */
+  routerOverride?: WorkerModel;
   pending?: PendingModelSelection;
   updatedAt: string;
 }

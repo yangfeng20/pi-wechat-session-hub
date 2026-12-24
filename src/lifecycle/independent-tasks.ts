@@ -1,3 +1,4 @@
+import { TaskModelFailure, validFallbackModels } from "../runtime/model-failover.ts";
 import { createHash } from "node:crypto";
 import { mkdir, open, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ interface Task {
   task: string;
   model: string;
   thinking: string;
+  fallbackModels?: string[];
   paused?: boolean;
   activate?: false;
   manualAt?: string;
@@ -41,7 +43,7 @@ function instant(value: string): number {
 
 function validate(task: Task): void {
   check(task && typeof task === "object" && Object.keys(task).every(key =>
-    ["id", "project", "sessionName", "task", "model", "thinking", "paused", "activate", "manualAt", "manualAliases", "trigger"].includes(key)));
+    ["id", "project", "sessionName", "task", "model", "thinking", "fallbackModels", "paused", "activate", "manualAt", "manualAliases", "trigger"].includes(key)));
   for (const s of [task.id, task.project, task.sessionName, task.task, task.model, task.thinking]) {
     check(typeof s === "string" && s.trim() && s === s.trim() && !s.includes("\0"));
   }
@@ -49,6 +51,7 @@ function validate(task: Task): void {
   check(task.sessionName.replaceAll("{date}", "2000-01-01").length <= 100);
   check(/^[\w][\w.-]*\/[\w][\w./-]*$/.test(task.model));
   check(["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(task.thinking));
+  if (task.fallbackModels !== undefined) check(validFallbackModels(task.model, task.fallbackModels));
   check(task.activate === undefined || task.activate === false);
   check(task.paused === undefined || typeof task.paused === "boolean");
   if (task.manualAt !== undefined) instant(task.manualAt);
@@ -243,15 +246,17 @@ export class IndependentTasks {
 
   private async launch({ key, task, date }: Due, dir: string): Promise<void> {
     let sessionId: string | undefined;
-    const uncertain = async () => {
+    const uncertain = async (error: unknown) => {
       await this.guard().then(() => mark(dir, "uncertain", sessionId)).catch(() => undefined);
-      this.warn(`独立任务 ${key} 未确认完成, 请核实执行记录, 未重投.`);
+      const detail = error instanceof TaskModelFailure ? error.message : "未确认完成";
+      this.warn(`独立任务 ${key} ${detail}, 请核实执行记录, 未重投.`);
     };
     try {
       await mark(dir, "claimed");
       await this.guard();
       const { session } = await this.deps.create({ projectAlias: task.project, name: task.sessionName.replaceAll("{date}", date),
-        activate: false, mode: "background", taskProfile: { model: task.model, thinking: task.thinking } });
+        activate: false, mode: "background", taskProfile: { model: task.model, thinking: task.thinking,
+          ...(task.fallbackModels?.length ? { fallbackModels: task.fallbackModels } : {}) } });
       sessionId = session.sessionId;
       await this.guard();
       await mark(dir, "dispatching", sessionId);
@@ -261,8 +266,8 @@ export class IndependentTasks {
         await this.guard();
         await mark(dir, "settled", id);
       }).catch(uncertain);
-    } catch {
-      await uncertain();
+    } catch (error) {
+      await uncertain(error);
     }
   }
 }

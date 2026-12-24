@@ -40,7 +40,8 @@ export class WorkerModelError extends Error {
    *
    * @param code 稳定的错误类别。
    */
-  constructor(readonly code: WorkerModelErrorCode) {
+  constructor(readonly code: WorkerModelErrorCode,
+    readonly retryKind?: import("./model-failover.ts").FailureKind) {
     super(ERROR_MESSAGES[code]);
     this.name = "WorkerModelError";
   }

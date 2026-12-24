@@ -1,3 +1,4 @@
+import { reasons } from "../runtime/model-failover.ts";
 import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
 import type { ConfigurationStore } from "../config/store.ts";
 import type { ManagerConfiguration } from "../config/types.ts";
@@ -312,7 +313,7 @@ export class SmartRouterService {
         buildRouterTurnEnvelope(turn.turnId, text, intentHint),
         owner?.instanceId,
         true,
-        intentHint === "business",
+        true,
       );
       const completed = this.finishTurn(routerSession.sessionId, turn.turnId);
       return resolveRouterTurnReply(completed, reply);
@@ -325,7 +326,7 @@ export class SmartRouterService {
   /**
    * 用配置的兜底策略投递一次真实 prompt, 给上层复用。
    *
-   * 模型失败只在尚未产生任何决策或副作用时允许用已知可用兜底重试一次;
+   * 配置模型链时只在空响应、未调用工具且轮次仍有效时重试; 未配置保留原业务兜底.
    * 业务失败只恢复模型并明确失败, 绝不重投。
    *
    * @param sessionId 被投递的会话 ID。
@@ -343,6 +344,16 @@ export class SmartRouterService {
     canRetry: boolean,
     media?: import("../gateway/inbound-images.ts").PromptMedia,
   ): Promise<string> {
+    const active = isRouter ? this.activeTurns.get(sessionId) : undefined;
+    if (active && this.sessionModels?.routerChain) {
+      try {
+        const chain = await this.sessionModels.routerChain(sessionId);
+        if (chain) return await this.promptRouterChain(active, chain, text, instanceId, canRetry, media);
+      } catch (error) {
+        if (error instanceof WorkerTurnAbortedError || error instanceof RouterPromptError) throw error;
+        throw new RouterPromptError("路由模型状态未确认, 已停止, 请检查 /router model.");
+      }
+    }
     try {
       const reply = await this.workerManager.prompt(sessionId, text, instanceId, media);
       await this.safeConfirm(sessionId);
@@ -357,7 +368,7 @@ export class SmartRouterService {
       const hasSideEffect = isRouter
         ? Boolean(turn?.dispatched || turn?.asked || turn?.decision)
         : true;
-      if (canRetry && !hasSideEffect && restored) {
+      if (canRetry && (!turn || turn.intentHint === "business") && !hasSideEffect && restored) {
         try {
           const reply = await this.workerManager.prompt(sessionId, text, instanceId);
           await this.safeConfirm(sessionId);
@@ -372,6 +383,44 @@ export class SmartRouterService {
         `模型失败(${MODEL_ERROR_LABELS[error.code]}): ${error.message}; ${restored ? "已恢复已知可用模型。" : "未找到可恢复的已知可用模型, 请稍后重试。"}`,
       );
     }
+  }
+
+  /** 同一微信轮次只重复未产生输出的推理, 不重新进入消息队列或执行工作会话. */
+  private async promptRouterChain(
+    turn: RouterTurnSnapshot, chain: string[], text: string, instanceId: string | undefined,
+    canRetry: boolean, media?: import("../gateway/inbound-images.ts").PromptMedia,
+  ): Promise<string> {
+    const id = turn.routerSessionId;
+    const models = this.sessionModels!;
+    const failures: string[] = [];
+    const safe = () => this.activeTurns.get(id) === turn && !turn.decision && !turn.dispatched &&
+      !turn.asked && !turn.routerToolUsed && Date.now() - turn.startedAt! <= ROUTER_TURN_TTL_MS;
+    const attempt = async (start: number): Promise<string> => {
+      if (!safe()) throw new RouterPromptError("路由轮次已失效或已执行操作, 未重投.");
+      const index = await models.selectRouterModel(id, instanceId, chain, start);
+      if (index === undefined) {
+        const detail = failures.length ? failures.join(", ") :
+          "当前进程没有可用候选, 若刚更新模型请在本机执行 /wx restart";
+        throw new RouterPromptError("路由无可用模型. " + detail + ". 请检查 /router model list.");
+      }
+      if (!safe()) throw new RouterPromptError("路由轮次已变化, 未重投.");
+      try {
+        const reply = await this.workerManager.prompt(id, text, instanceId, media);
+        await this.safeConfirm(id);
+        if (index > 0) turn.fallbackNotice = "已使用第 " + index + " 个备用路由模型.";
+        return reply;
+      } catch (error) {
+        if (error instanceof WorkerTurnAbortedError) throw error;
+        if (!(error instanceof WorkerModelError)) throw new RouterPromptError("路由结果未确认, 未重投.");
+        await models.invalidateRouterModel(id, chain[index]);
+        if (!error.retryKind || !canRetry || !safe()) {
+          throw new RouterPromptError("路由模型失败(" + MODEL_ERROR_LABELS[error.code] + "), 未重投.");
+        }
+        failures.push("#" + (index + 1) + " " + reasons[error.retryKind]);
+        return attempt(index + 1);
+      }
+    };
+    return attempt(0);
   }
 
   /**
@@ -769,7 +818,7 @@ export class SmartRouterService {
         buildRouterTurnEnvelope(turnId, originalMessage, intentHint, context),
         owner?.instanceId,
         true,
-        intentHint === "business",
+        true,
       );
       const notice = this.activeTurns.get(routerSession.sessionId)?.fallbackNotice;
       const plan = this.resolvePlan(routerSession.sessionId, turnId, intentHint, reply);

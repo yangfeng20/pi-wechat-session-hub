@@ -1,3 +1,4 @@
+import { validFallbackModels } from "../runtime/model-failover.ts";
 import { isAbsolute } from "node:path";
 import { createDefaultConfiguration } from "./defaults.ts";
 import { getCredentialFilePath } from "./paths.ts";
@@ -271,6 +272,12 @@ function validateRouting(
     }
     if (typeof model.id !== "string" || !model.id.trim()) {
       throw new ConfigurationValidationError("routing.model.id 必须是非空字符串。");
+    }
+  }
+  if (routing.fallbackModels !== undefined) {
+    const primary = routing.model as { provider: string; id: string } | undefined;
+    if (!primary || !validFallbackModels(primary.provider + "/" + primary.id, routing.fallbackModels)) {
+      throw new ConfigurationValidationError("routing.fallbackModels 需要 routing.model 和最多 5 个不重复的 provider/id.");
     }
   }
   if (routing.context !== undefined) {

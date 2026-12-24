@@ -72,6 +72,8 @@ export interface RoutingConfiguration {
   systemPrompt?: string;
   /** 可选默认模型; 未配置时沿用 Pi 当前设置或首次实测模型。 */
   model?: RoutingModelConfiguration;
+  /** 智能路由专用备用模型列表, 按完整 provider/id 排序. */
+  fallbackModels?: string[];
   /** 路由轮次的上下文注入配置。 */
   context?: RoutingContextConfiguration;
   [key: string]: unknown;
