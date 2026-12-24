@@ -7,6 +7,7 @@ import { ConfigurationStore } from "../src/config/store.ts";
 import { GatewayCommandRouter } from "../src/gateway/command-router.ts";
 import { DurableMessageQueue } from "../src/gateway/durable-message-queue.ts";
 import { SessionLifecycleService } from "../src/gateway/session-lifecycle-service.ts";
+import { TaskModelFailure } from "../src/runtime/model-failover.ts";
 import { IndependentTasks, dueTasks } from "../src/lifecycle/independent-tasks.ts";
 import { ProjectService } from "../src/projects/project-service.ts";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
@@ -18,6 +19,15 @@ const task = { id: "sample", project: "demo", sessionName: "任务-{date}", task
   model: "demo/model", thinking: "max", trigger };
 const at = "2026-12-25T10:00:00Z";
 const now = Date.parse(at);
+
+test("备用链保持顺序和统一思考等级, 拒绝重复、无效或过长的配置", () => {
+  const fallbackModels = ["second/model", "third/org/model"];
+  assert.deepEqual(dueTasks([{ ...task, fallbackModels }], now)[0].task.fallbackModels, fallbackModels);
+  for (const invalid of [null, "bad", [task.model], ["a/b", "a/b"], ["a/"], [42], [" a/b"], ["a/b\n"],
+      Array.from({ length: 6 }, (_, i) => "a/b" + i)]) {
+    assert.throws(() => dueTasks([{ ...task, fallbackModels: invalid }], now));
+  }
+});
 
 test("上海周五日程, 暂停与跨期", () => {
   const weekly = { ...task, trigger: { ...trigger, type: "weekly", on: [5] } };
@@ -54,6 +64,35 @@ test("配置拒绝非法时区、无效日期、重复 ID、路由抢占和任�
     assert.throws(() => dueTasks([{ ...task, ...bad }], now));
   }
   assert.throws(() => dueTasks([task, task], now));
+});
+
+test("备用链透传, 全部失败只汇总一次且不重投", { timeout: 5000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "hub-model-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const fallbackModels = ["secondary/other"];
+  await writeFile(join(directory, "independent-tasks.json"), JSON.stringify([{ ...task, fallbackModels }]));
+  const alerts: string[] = [];
+  let signal!: () => void;
+  const done = new Promise<void>(resolve => { signal = resolve; });
+  let prompts = 0;
+  const scheduler = new IndependentTasks({
+    directory, assertOwned: async () => {},
+    alert: async text => { alerts.push(text); signal(); },
+    create: async request => {
+      assert.deepEqual(request.taskProfile, { model: task.model, thinking: task.thinking, fallbackModels });
+      return { smartMode: true, created: true, resumed: false, session: { sessionId: "x", sessionFile: "x",
+        cwd: directory, projectAlias: "demo", mode: "background", state: "pending", lastActivityAt: at } };
+    },
+    prompt: async () => { prompts++; throw new TaskModelFailure(["quota", "transient"]); },
+  });
+  await scheduler.tick(now);
+  await done;
+  await scheduler.tick(now + 100);
+  await scheduler.stop();
+  assert.equal(prompts, 1);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /#1 额度不足, #2 临时故障/);
+  assert.ok(!alerts[0].includes(fallbackModels[0]));
 });
 
 test("占用落盘后不等待模型, 重启不重投, 显式重生成用全新会话", async t => {

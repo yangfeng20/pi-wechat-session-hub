@@ -11,6 +11,7 @@ import {
   SessionModelStore,
   type SessionModelRecord,
 } from "./model-store.ts";
+import { selectCandidate } from "../runtime/model-failover.ts";
 import { matchModelsByQuery } from "./model-intent.ts";
 
 /** 模型管理服务所需的隔离依赖。 */
@@ -325,7 +326,7 @@ export class SessionModelService {
     if (!defaultModel) {
       return "尚未确定默认模型; 请先让会话成功回复一次或配置 routing.model。";
     }
-    return this.applySwitch(originSessionId, targetSessionId, defaultModel, instanceId);
+    return this.applySwitch(originSessionId, targetSessionId, defaultModel, instanceId, true);
   }
 
   /**
@@ -351,6 +352,54 @@ export class SessionModelService {
       return "没有上一个模型可切回。";
     }
     return this.applySwitch(originSessionId, targetSessionId, record.previous, instanceId);
+  }
+
+  /** 路由入口专用. 只使用配置中的候选, 不把旧会话里已失效的自身当作兜底. */
+  async routerChain(sessionId: string): Promise<string[] | undefined> {
+    const { config } = await this.configStore.load();
+    const { model, fallbackModels } = config.routing;
+    if (!model) return;
+    const { router } = await this.registry.readSnapshot();
+    if (router.routerSessionId !== sessionId) throw new WorkerModelError("model_verification_failed");
+    const record = await this.store.get(sessionId);
+    const override = record?.routerOverride;
+    const primary = model.provider + "/" + model.id;
+    return [...new Set([...(override ? [override.provider + "/" + override.id] : []),
+      primary, ...(fallbackModels ?? [])])];
+  }
+
+  /** 仅对同一入口实例按序选型, 回读不一致或状态未知时停止, 不把选型当成调用成功. */
+  async selectRouterModel(sessionId: string, instanceId: string | undefined, chain: string[], start: number) {
+    return this.runSerialized(sessionId, async () => {
+      const live = await this.inspect(sessionId, instanceId);
+      if (!live || !this.workerManager.setSessionModel) throw new WorkerModelError("model_verification_failed");
+      return selectCandidate(chain, start, async name => {
+        const target = live.available.find(item => item.provider + "/" + item.id === name);
+        if (!target) return false;
+        if (!modelsEqual(live.current, target)) {
+          try {
+            const actual = await this.workerManager.setSessionModel!(sessionId, target, instanceId);
+            if (!modelsEqual(actual, target)) throw new WorkerModelError("model_verification_failed");
+          } catch (error) {
+            if (error instanceof WorkerModelError && error.code === "model_not_found") return false;
+            throw error;
+          }
+        }
+        await this.store.update(sessionId, record => ({
+          ...record, sessionId, current: target,
+          currentVerified: Boolean(record?.currentVerified && modelsEqual(record.current, target)),
+          verifiedFallback: undefined, updatedAt: new Date().toISOString(),
+        }));
+        return true;
+      });
+    });
+  }
+
+  /** 标记已失败的模型不可用, 避免状态页继续声称该模型已验证. */
+  async invalidateRouterModel(sessionId: string, name: string) {
+    await this.store.update(sessionId, record => record?.current &&
+      record.current.provider + "/" + record.current.id === name
+      ? { ...record, currentVerified: false, updatedAt: new Date().toISOString() } : record);
   }
 
   /**
@@ -543,6 +592,7 @@ export class SessionModelService {
     targetSessionId: string,
     model: WorkerModel,
     instanceId?: string,
+    resetDefault = false,
   ): Promise<string> {
     return this.runSerialized(targetSessionId, async () => {
       if (!this.workerManager.setSessionModel) {
@@ -553,7 +603,8 @@ export class SessionModelService {
         return prepared;
       }
       const before = await this.store.get(targetSessionId);
-      const live = (await this.inspectSafe(targetSessionId, instanceId))?.current;
+      const catalogue = await this.inspectSafe(targetSessionId, instanceId);
+      const live = catalogue?.current;
       const old = live ?? before?.current;
       const targetLabel = await this.label(targetSessionId);
       const prior = old && !modelsEqual(old, model) && (before?.currentVerified || !modelsEqual(before?.current, old))
@@ -586,13 +637,17 @@ export class SessionModelService {
           }
         }
         const code = error instanceof WorkerModelError ? error.code : "model_error";
+        const missing = code === "model_not_found" && catalogue && !catalogue.available.some(item => modelsEqual(item, model));
         const reason = error instanceof WorkerModelError
           ? error.message
           : "模型切换失败, 本轮没有可验证的结果。";
         return [
           `切换失败(${code}): ${reason}`,
+          ...(missing ? ["当前 Pi 进程的模型列表没有该型号. 若刚更新过模型, 请在本机执行 /wx restart 后再切换."] : []),
           restored
-            ? `已恢复已知可用模型 ${formatModel(restoreTarget)}。`
+            ? missing
+              ? `已切回 ${formatModel(restoreTarget)}, 不代表该模型当前可用.`
+              : `已恢复已知可用模型 ${formatModel(restoreTarget)}。`
             : restoreTarget
               ? `已知可用模型 ${formatModel(restoreTarget)} 仍保留在记录中, 请稍后重试。`
               : "没有可恢复的已知可用模型, 请稍后重试。",
@@ -604,6 +659,7 @@ export class SessionModelService {
         previous: modelsEqual(old, model) ? record?.previous : old ?? record?.previous,
         current: model,
         currentVerified: Boolean(record?.currentVerified && modelsEqual(record.current, model)),
+        ...(targetSessionId === originSessionId ? { routerOverride: resetDefault ? undefined : model } : {}),
         verifiedFallback: fallback,
         defaultModel: record?.defaultModel,
         updatedAt: new Date().toISOString(),

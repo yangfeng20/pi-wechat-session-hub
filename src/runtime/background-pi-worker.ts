@@ -1,5 +1,6 @@
+import { TaskModelFailure, failureKind, selectCandidate, type FailureKind } from "./model-failover.ts";
 import { WorkerTurnAbortedError } from "./worker-turn.ts";
-import { isRouterReceipt } from "../router/router-context.ts";
+import { isRouterReceipt, parseRouterTurnId } from "../router/router-context.ts";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { PiCliInvocation } from "./pi-cli.ts";
@@ -14,6 +15,7 @@ import {
 } from "./worker-model.ts";
 import type { SessionIndexRecord, WorkerState } from "../registry/types.ts";
 import { fileURLToPath } from "node:url";
+import { detectsTextOnlyModel, markSkippedImages, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
 
 type TaskProfile = SessionIndexRecord["taskProfile"];
 
@@ -22,11 +24,33 @@ function verifyTaskProfile(profile: TaskProfile, state: unknown): void {
   if (!profile) return;
   const data = asRecord(state);
   const model = asRecord(data?.model);
-  if (!model || model.provider + "/" + model.id !== profile.model || data?.thinkingLevel !== profile.thinking) {
+  if (!model || ![profile.model, ...(profile.fallbackModels ?? [])].includes(model.provider + "/" + model.id) ||
+      data?.thinkingLevel !== profile.thinking) {
     throw new PiRpcError("独立任务模型或思考等级不符, 已停止投递.");
   }
 }
-import { detectsTextOnlyModel, markSkippedImages, IMAGES_SKIPPED_NOTICE, TEXT_ONLY_MODEL_NOTICE, toPiImageContent, type PromptMedia } from "../gateway/inbound-images.ts";
+/** 只在尚未投递时挑选可用模型. RPC 断线或状态不明不重放任何请求. */
+async function selectTaskModel(client: PiRpcClient, profile: NonNullable<TaskProfile>) {
+  const commands = asRecord((await client.request({ type: "get_commands" })).data)?.commands;
+  if (!Array.isArray(commands) || !commands.some(command =>
+    command?.source === "extension" && command.name === "hub-task-model-status")) {
+    throw new PiRpcError("任务故障转移扩展未就绪, 请核实 Pi 版本和扩展加载状态.");
+  }
+  const candidates = [profile.model, ...(profile.fallbackModels ?? [])];
+  const catalogue = asRecord((await client.request({ type: "get_available_models" })).data)?.models;
+  if (!Array.isArray(catalogue)) throw new PiRpcError("无法核实独立任务模型列表.");
+  const available = catalogue.map(toWorkerModel);
+  const chosen = await selectCandidate(candidates, 0, async name => {
+    const target = available.find(m => m && m.provider + "/" + m.id === name);
+    if (!target) return false;
+    await client.request({ type: "set_model", provider: target.provider, modelId: target.id });
+    await client.request({ type: "set_thinking_level", level: profile.thinking });
+    const state = asRecord((await client.request({ type: "get_state" })).data);
+    if (!modelsEqual(toWorkerModel(state?.model), target)) throw new WorkerModelError("model_verification_failed");
+    return state?.thinkingLevel === profile.thinking;
+  });
+  if (chosen === undefined) throw new TaskModelFailure(candidates.map(() => "unavailable"));
+}
 
 export interface BackgroundPiWorkerOptions {
   taskProfile?: TaskProfile;
@@ -134,6 +158,7 @@ export class BackgroundPiWorker extends EventEmitter {
    */
   static async start(options: BackgroundPiWorkerOptions): Promise<BackgroundPiWorker> {
     const args: string[] = [];
+    const chain = options.taskProfile?.fallbackModels?.length ? options.taskProfile : undefined;
     if (options.sessionDirectory) {
       args.push("--session-dir", options.sessionDirectory);
     }
@@ -148,8 +173,12 @@ export class BackgroundPiWorker extends EventEmitter {
       const split = model.indexOf("/");
       if (split <= 0 || split === model.length - 1) throw new PiRpcError("独立任务模型格式错误.");
       // 白名单加载, 避免新会话或审核续接接管项目共享调度.
-      args.push("--no-extensions", "-e", fileURLToPath(new URL("../../extensions/wechat-session-hub.ts", import.meta.url)),
-        "--provider", model.slice(0, split), "--model", model.slice(split + 1), "--thinking", thinking);
+      args.push("--no-extensions", "-e", fileURLToPath(new URL("../../extensions/wechat-session-hub.ts", import.meta.url)));
+      if (chain) {
+        args.push("-e", fileURLToPath(new URL("./task-failover.ts", import.meta.url)));
+      } else {
+        args.push("--provider", model.slice(0, split), "--model", model.slice(split + 1), "--thinking", thinking);
+      }
       if (!options.disableDiscoveredResources) args.push("-e", "builtin:mcp");
     }
     if (options.disableDiscoveredResources) {
@@ -165,11 +194,12 @@ export class BackgroundPiWorker extends EventEmitter {
       invocation: options.invocation,
       args,
       cwd: options.cwd,
-      env: options.env,
+      env: chain ? { ...(options.env ?? process.env), PI_HUB_TASK_PROFILE: JSON.stringify(chain) } : options.env,
       requestTimeoutMs: options.startupTimeoutMs ?? 15000,
     });
 
     try {
+      if (chain) await selectTaskModel(client, chain);
       const stateResponse = await client.request(
         { type: "get_state" },
         options.startupTimeoutMs ?? 15000,
@@ -327,11 +357,21 @@ export class BackgroundPiWorker extends EventEmitter {
     let settled = false;
     let interrupted = false;
     let assistantModelError: WorkerModelError | undefined;
+    const profile = this.info.taskProfile;
+    const chain = profile?.fallbackModels?.length ? [profile.model, ...profile.fallbackModels] : [];
+    const failures: FailureKind[] = chain.map(() => "unavailable");
+    const router = !profile && Boolean(parseRouterTurnId(message));
+    let routerRetry: FailureKind | undefined;
+    let hasOutput = false;
+    let managedFailure = false;
+    let finalTaskText = "";
     const abortController = new AbortController();
     const assistantMessages: string[] = [];
     const onMessageEnd = (event: Record<string, unknown>): void => {
       const agentMessage = asRecord(event.message);
+      if (router && agentMessage?.role === "toolResult") hasOutput = true;
       if (agentMessage && isRouterReceipt(message, agentMessage)) {
+        if (router) assistantModelError = undefined;
         assistantMessages.push("路由决策已记录");
         return;
       }
@@ -342,10 +382,23 @@ export class BackgroundPiWorker extends EventEmitter {
         interrupted = true;
         return;
       }
+      const text = extractAssistantText(agentMessage.content);
+      if (router) {
+        if (agentMessage.stopReason !== "error" || !Array.isArray(agentMessage.content) || agentMessage.content.length) hasOutput = true;
+        routerRetry = !hasOutput ? failureKind(String(agentMessage.errorMessage ?? "")) : undefined;
+        if (agentMessage.stopReason === "stop" && text) assistantModelError = undefined;
+      }
+      if (profile) {
+        finalTaskText = agentMessage.stopReason === "stop" ? text : "";
+        const kind = /^hub-task:(quota|unavailable|transient)$/.exec(String(agentMessage.errorMessage))?.[1];
+        const index = chain.indexOf(agentMessage.provider + "/" + agentMessage.model);
+        managedFailure = agentMessage.stopReason === "error" && !!kind && index >= 0;
+        if (managedFailure) failures[index] = kind as FailureKind;
+        if (finalTaskText) assistantModelError = undefined;
+      }
       if (agentMessage.stopReason === "error") {
         assistantModelError = modelErrorFromText(agentMessage.errorMessage);
       }
-      const text = extractAssistantText(agentMessage.content);
       if (text) {
         assistantMessages.push(text);
       }
@@ -368,13 +421,17 @@ export class BackgroundPiWorker extends EventEmitter {
         throw new PiRpcError("Pi extension 已处理该消息, 没有启动模型 turn。", "prompt");
       }
       accepted = true;
-      await settledPromise;
+      const end = await settledPromise;
       settled = true;
-      if (interrupted) throw new WorkerTurnAbortedError();
+      if (interrupted || ((profile || router) && end.aborted === true)) throw new WorkerTurnAbortedError();
+      if (managedFailure) throw new TaskModelFailure(failures);
+      if (routerRetry && assistantModelError) {
+        assistantModelError = new WorkerModelError(assistantModelError.code, routerRetry);
+      }
       if (assistantModelError) {
         throw assistantModelError;
       }
-      const finalText = assistantMessages.at(-1);
+      const finalText = profile ? finalTaskText : assistantMessages.at(-1);
       if (!finalText) {
         throw new PiRpcError("Pi session 已结束本轮, 但没有可返回的 assistant 文本。");
       }
@@ -382,7 +439,7 @@ export class BackgroundPiWorker extends EventEmitter {
     } catch (error) {
       abortController.abort();
       await settledPromise.catch(() => undefined);
-      if (error instanceof WorkerTurnAbortedError) throw error;
+      if (error instanceof WorkerTurnAbortedError || error instanceof TaskModelFailure) throw error;
       if (assistantModelError) {
         throw assistantModelError;
       }

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { validateConfiguration } from "../src/config/validation.ts";
 import { GatewayLease } from "../src/registry/gateway-lease.ts";
 import {
   classifyModelMessage,
@@ -28,6 +29,7 @@ interface SwitchCall {
 
 interface EnvironmentOptions {
   configuredModel?: { provider: string; id: string };
+  fallbackModels?: string[];
   current?: WorkerModel;
   available?: WorkerModel[];
   failOnSwitchCall?: number;
@@ -115,7 +117,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   };
 
   const configStore = {
-    load: async () => ({ config: { routing: options.configuredModel ? { model: options.configuredModel } : {} } }),
+    load: async () => ({ config: { routing: options.configuredModel ? { model: options.configuredModel, fallbackModels: options.fallbackModels } : {} } }),
     update: async () => undefined,
   };
 
@@ -369,6 +371,94 @@ test("M2 routing.model 仅作路由默认, 不作为业务会话默认且重启�
   const afterRestart = await restarted.status("router", "router");
   assert.match(afterRestart, /混元 HY4 Flash|hunyuan-free/);
   assert.deepEqual((await env.store.get("router"))?.current, beforeRestart?.current);
+});
+
+test("路由链校验拒绝无主模型、重复和无效标识", () => {
+  const routing = { mode: "smart", routerSessionName: "入口", model: deepseek };
+  assert.throws(() => validateConfiguration({ routing: { ...routing, model: undefined, fallbackModels: ["a/b"] } }));
+  for (const fallbackModels of [["deepseek/deepseek-chat"], ["a/b", "a/b"], ["invalid"], "a/b"]) {
+    assert.throws(() => validateConfiguration({ routing: { ...routing, fallbackModels } }));
+  }
+  const fallbackModels = ["openrouter/openai/gpt-4o"];
+  assert.deepEqual(validateConfiguration({ routing: { ...routing, fallbackModels } }).routing.fallbackModels, fallbackModels);
+});
+
+test("目录更新但旧进程缺少新默认模型, 提示刷新, 不把切回旧模型当成真实可用", async t => {
+  const env = await createEnvironment(t, { configuredModel: gpt, available: [deepseek], failModels: [gpt.id] });
+  const message = await env.service.restoreDefault("router", "router");
+  assert.match(message, /当前 Pi 进程.*\/wx restart/);
+  assert.doesNotMatch(message, /已恢复已知可用模型/);
+  await assert.rejects(env.smartRouter.planRouterTurn("有哪些会话", "route-old", "有哪些会话"), /\/wx restart/);
+  assert.equal(env.promptCalls, 0);
+  env.setAvailable(AVAILABLE);
+  env.setCurrentModel(gpt);
+  const plan = await env.smartRouter.planRouterTurn("有哪些会话", "route-new", "有哪些会话");
+  assert.equal(plan.kind, "meta");
+  assert.equal((await env.store.get("router"))?.current?.id, gpt.id);
+});
+
+test("入口查询空响应遇到下线, 同轮跳过缺失模型, 下一轮重新优先主模型", async t => {
+  let calls = 0;
+  const env = await createEnvironment(t, {
+    configuredModel: hunyuanFree, fallbackModels: ["gone/model", "openrouter/openai/gpt-4o"],
+    promptHook: () => {
+      if (++calls === 1) throw new WorkerModelError("model_not_found", "unavailable");
+    },
+  });
+  await env.service.status("router", "router");
+  const plan = await env.smartRouter.planRouterTurn("现在有哪些会话活跃", "route-1", "现在有哪些会话活跃");
+  assert.equal(plan.kind, "meta");
+  assert.match(plan.notice ?? "", /备用/);
+  assert.deepEqual(env.switchCalls.map(x => x.model.id), [hunyuanFree.id, gpt.id]);
+  assert.equal(env.promptMessages[0], env.promptMessages[1]);
+  assert.equal((await env.store.get("router"))?.currentVerified, true);
+  await env.smartRouter.planRouterTurn("现在有哪些会话活跃", "route-2", "现在有哪些会话活跃");
+  assert.equal(env.switchCalls.at(-1)?.model.id, hunyuanFree.id);
+  assert.equal(env.promptCalls, 3);
+});
+
+test("接到创建决策后模型失败, 沿用唯一决策且不再投递", async t => {
+  const env = await createEnvironment(t, {
+    configuredModel: deepseek, fallbackModels: ["tencent/hunyuan-free"],
+    promptHook: () => {
+      assert.ok(env.smartRouter.recordDecision("router", "route-create", {
+        kind: "create", projectAlias: "demo", turnId: "route-create", mode: "background", createdAt: Date.now(),
+      }));
+      throw new WorkerModelError("model_timeout", "transient");
+    },
+  });
+  const plan = await env.smartRouter.planRouterTurn("新建会话", "route-create", "新建会话");
+  assert.equal(plan.kind, "create");
+  assert.equal(env.promptCalls, 1);
+  assert.equal(env.switchCalls.length, 0);
+});
+
+test("入口已操作、权限问题或状态不明均不切换; 链耗尽每个候选只走一次", async t => {
+  for (const scenario of ["tool", "auth", "rpc", "exhausted"]) {
+    const env = await createEnvironment(t, {
+      configuredModel: deepseek, fallbackModels: ["tencent/hunyuan-free"],
+      promptHook: () => {
+        if (scenario === "tool") env.smartRouter.recordToolCall("router", "router_set_default");
+        if (scenario === "auth") throw new WorkerModelError("model_unauthorized");
+        if (scenario === "rpc") throw new Error("内部错误原文");
+        throw new WorkerModelError("model_rate_limited", "quota");
+      },
+    });
+    await assert.rejects(env.smartRouter.planRouterTurn("有哪些会话", "route-f", "有哪些会话"),
+      error => error instanceof RouterPromptError && !error.message.includes("内部错误原文"));
+    assert.equal(env.promptCalls, scenario === "exhausted" ? 2 : 1);
+    assert.equal(env.switchCalls.length, scenario === "exhausted" ? 1 : 0);
+  }
+});
+
+test("手动指定入口模型仍有效, 恢复默认后重新遵循配置", async t => {
+  const env = await createEnvironment(t, { configuredModel: deepseek, fallbackModels: ["tencent/hunyuan-free"] });
+  await env.service.switchByQuery("router", "router", "HY4 Flash");
+  await env.smartRouter.planRouterTurn("有哪些会话", "one", "有哪些会话");
+  assert.equal(env.switchCalls.at(-1)?.model.id, hunyuanFree.id);
+  await env.service.restoreDefault("router", "router");
+  await env.smartRouter.planRouterTurn("有哪些会话", "two", "有哪些会话");
+  assert.equal(env.switchCalls.at(-1)?.model.id, deepseek.id);
 });
 
 test("M2 有 dispatch 尝试或 canRetry=false 时仅恢复兜底, 不重投且反馈脱敏", async (t) => {
