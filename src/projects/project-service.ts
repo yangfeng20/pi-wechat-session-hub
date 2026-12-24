@@ -119,21 +119,37 @@ export class ProjectService {
     alias: string;
     project: ProjectDefinition;
   }> {
-    let resolved: { alias: string; project: ProjectDefinition } | undefined;
-    await this.store.update(async (config) => {
+    const lookup = async (config: ManagerConfiguration) => {
       const canonicalPath = await validateProjectDirectory(cwd, config.allowedProjectRoots);
       for (const [alias, project] of Object.entries(config.projects)) {
         try {
           const projectPath = await getCanonicalDirectory(project.path, "project_directory_not_found");
           if (samePath(projectPath, canonicalPath)) {
-            resolved = { alias, project: { ...project, path: projectPath } };
-            return config.defaultProject ? config : { ...config, defaultProject: alias };
+            return { canonicalPath, match: { alias, project: { ...project, path: projectPath } } };
           }
         } catch (error) {
           if (!(error instanceof ProjectServiceError)) {
             throw error;
           }
         }
+      }
+      return { canonicalPath, match: undefined };
+    };
+    const { config } = await this.store.load();
+    if (config.defaultProject) {
+      const { match } = await lookup(config);
+      if (match) {
+        return match;
+      }
+    }
+
+    // 等待锁期间授权根和项目映射都可能改变, 必须重新校验.
+    let resolved: { alias: string; project: ProjectDefinition } | undefined;
+    await this.store.update(async (config) => {
+      const { canonicalPath, match } = await lookup(config);
+      if (match) {
+        resolved = match;
+        return config.defaultProject ? config : { ...config, defaultProject: match.alias };
       }
 
       const displayName = basename(canonicalPath) || canonicalPath;

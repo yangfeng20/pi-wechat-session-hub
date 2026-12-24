@@ -9,6 +9,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { ConfigurationBusyError } from "../config/store.ts";
 import { ProjectService, ProjectServiceError } from "../projects/project-service.ts";
 import {
   createStableNamedPipe,
@@ -60,6 +61,14 @@ const bridgeProcess = process as UiWorkerBridgeProcessState;
 const PROCESS_BIRTH_ID = `${process.pid}:${Math.floor(Date.now() - process.uptime() * 1000)}`;
 const RECOVERY_CHECK_INTERVAL_MS = 15000;
 
+/** 只恢复可能自行消失的配置竞争, 授权和格式错误必须显式处理. */
+function isTransientRegistrationError(error: unknown): boolean {
+  return error instanceof ConfigurationBusyError ||
+    (error instanceof Error && "code" in error &&
+      ["EBUSY", "EAGAIN", "EMFILE", "ENFILE", ...(process.platform === "win32" ? ["EPERM", "EACCES"] : [])]
+        .includes(String(error.code)));
+}
+
 /**
  * 在一个 Pi TUI extension host 内运行 session owner named pipe bridge。
  */
@@ -71,6 +80,7 @@ export class UiWorkerExtensionBridge {
   private connectionTask?: Promise<void>;
   private reconnectTimer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
+  private sessionGeneration = 0;
   private heartbeatTimer?: NodeJS.Timeout;
   private reconnectDelayMs = 500;
   private closing = false;
@@ -186,14 +196,46 @@ export class UiWorkerExtensionBridge {
    * @returns 注册和重连任务开始后正常结束。
    */
   async attach(pi: ExtensionAPI, context: ExtensionContext): Promise<void> {
+    if (this.closing) {
+      return;
+    }
+    this.sessionGeneration++;
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = undefined;
     const isFirstSession = this.initialSessionId === undefined;
     if (isFirstSession && this.launchRecord?.sessionName) {
       pi.setSessionName(this.launchRecord.sessionName);
     }
-    const registration = await this.createRegistration(context, isFirstSession);
-    const previous = this.registration;
     this.pi = pi;
     this.context = context;
+    await this.prepareRegistration(context, this.sessionGeneration);
+  }
+
+  /** 首次接入和定时恢复使用相同的校验和接管流程. */
+  private async prepareRegistration(context: ExtensionContext, generation: number): Promise<void> {
+    let registration: UiWorkerRegistration;
+    try {
+      registration = await this.createRegistration(context, this.initialSessionId === undefined);
+    } catch (error) {
+      if (this.closing || generation !== this.sessionGeneration) {
+        return;
+      }
+      this.registration = undefined;
+      const previous = this.client;
+      this.client = undefined;
+      previous?.close();
+      this.stopHeartbeat();
+      this.lastDisconnectReason = error instanceof Error ? error.message : "注册准备失败";
+      this.notifyConnectionState("disconnected");
+      if (isTransientRegistrationError(error)) {
+        this.scheduleRecoveryCheck();
+      }
+      throw error;
+    }
+    if (this.closing || generation !== this.sessionGeneration) {
+      return;
+    }
+    const previous = this.registration;
     this.registration = registration;
     if (!this.initialSessionId) {
       this.initialSessionId = registration.sessionId;
@@ -337,21 +379,28 @@ export class UiWorkerExtensionBridge {
     this.latestModelError = undefined;
     this.latestAssistantText = "";
     pending?.reject(new UiWorkerIpcError("worker_disconnected", "Pi session 正在关闭或切换, remote prompt 未完成。 "));
+    this.sessionGeneration++;
+    this.clearTimers();
     if (event.reason !== "quit") {
+      const wasRegistered = Boolean(this.registration);
       this.registration = undefined;
-      this.stopHeartbeat();
       const previousClient = this.client;
       this.client = undefined;
       previousClient?.close();
       this.lastDisconnectReason = `session ${event.reason} 切换中`;
       this.notifyConnectionState("disconnected");
-      this.scheduleRecoveryCheck();
+      // Pi 原生切换可能只更新现有 context 而不再次 attach. 已注册会话用新代次兜底.
+      if (wasRegistered && event.reason !== "reload") {
+        this.scheduleRecoveryCheck();
+      } else {
+        this.pi = undefined;
+        this.context = undefined;
+      }
       return;
     }
     this.pi = undefined;
     this.context = undefined;
     this.closing = true;
-    this.clearTimers();
     const client = this.client;
     this.client = undefined;
     if (client) {
@@ -655,7 +704,6 @@ export class UiWorkerExtensionBridge {
     if (!this.registration) {
       this.lastDisconnectReason ??= "缺少 session registration, 等待 session 重新 attach";
       this.notifyConnectionState("disconnected");
-      this.scheduleRecoveryCheck();
       return;
     }
     this.reconnectTimer = setTimeout(() => {
@@ -680,37 +728,20 @@ export class UiWorkerExtensionBridge {
     if (this.closing || this.client || this.recoveryTimer) {
       return;
     }
+    const generation = this.sessionGeneration;
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = undefined;
-      void this.recoverRegistration();
+      const context = this.context;
+      if (!context || this.closing || generation !== this.sessionGeneration || this.client) {
+        return;
+      }
+      void this.prepareRegistration(context, generation).catch((error: unknown) => {
+        if (!this.closing && generation === this.sessionGeneration && !isTransientRegistrationError(error)) {
+          context.ui.notify(`微信连接恢复停止: ${this.lastDisconnectReason}`, "error");
+        }
+      });
     }, RECOVERY_CHECK_INTERVAL_MS);
     this.recoveryTimer.unref();
-  }
-
-  /**
-   * 尝试用当前 Pi context 重建 registration 并恢复 IPC 连接。
-   *
-   * @returns 无返回值。
-   */
-  private async recoverRegistration(): Promise<void> {
-    if (this.closing || this.client) {
-      return;
-    }
-    if (!this.registration && this.pi && this.context) {
-      try {
-        this.registration = await this.createRegistration(this.context, false);
-      } catch (error) {
-        this.lastDisconnectReason = error instanceof Error ? error.message : "重建 registration 失败";
-      }
-    }
-    if (this.registration) {
-      this.reconnectDelayMs = 500;
-      this.notifyConnectionState("connecting");
-      this.scheduleConnect(0);
-      return;
-    }
-    this.notifyConnectionState("disconnected");
-    this.scheduleRecoveryCheck();
   }
 
   /**
@@ -719,6 +750,7 @@ export class UiWorkerExtensionBridge {
    * @returns 握手成功后开始 heartbeat。
    */
   private async connectOnce(): Promise<void> {
+    const generation = this.sessionGeneration;
     const registration = this.registration;
     if (!registration || this.closing) {
       return;
@@ -727,6 +759,9 @@ export class UiWorkerExtensionBridge {
       const managerToken = this.launchRecord
         ? undefined
         : await readOrCreateUiWorkerAttachToken(this.managerDirectory);
+      if (this.closing || generation !== this.sessionGeneration) {
+        return;
+      }
       const client = await UiWorkerIpcClient.connect(
         this.launchRecord?.pipeEndpoint ?? createStableNamedPipe(this.managerDirectory),
         this.launchRecord?.ticket ?? "",
@@ -738,6 +773,7 @@ export class UiWorkerExtensionBridge {
       );
       if (
         this.closing ||
+        generation !== this.sessionGeneration ||
         !this.registration ||
         this.registration.instanceId !== registration.instanceId ||
         this.registration.sessionId !== registration.sessionId
@@ -777,6 +813,9 @@ export class UiWorkerExtensionBridge {
       this.startHeartbeat();
       client.notify("heartbeat", { state: registration.state });
     } catch (error) {
+      if (this.closing || generation !== this.sessionGeneration) {
+        return;
+      }
       this.reconnectAttempts += 1;
       this.lastDisconnectReason = error instanceof Error ? error.message : "UI worker IPC 连接失败";
       this.notifyConnectionState("connecting");
@@ -1032,6 +1071,10 @@ export function registerUiWorkerBridgeHooks(
     try {
       await bridge.attach(pi, sessionContext);
     } catch (error) {
+      if (isTransientRegistrationError(error)) {
+        sessionContext.ui.notify("微信注册暂时失败, 将在 15 秒后自动重试. 可用 /wx status 查看原因.", "warning");
+        return;
+      }
       if (error instanceof UiWorkerIpcError && error.code === "project_not_registered") {
         sessionContext.ui.notify(error.message, "warning");
         return;

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -6,6 +7,24 @@ import { getCredentialFilePath, getManagerConfigurationPath } from "./paths.ts";
 import { createDefaultConfiguration } from "./defaults.ts";
 import { ConfigurationValidationError, validateConfiguration } from "./validation.ts";
 import type { ManagerConfiguration } from "./types.ts";
+
+/** 仅重试竞争点, 不重复执行配置更新回调. 抖动避免多个会话同步争锁. */
+async function retryContention<T>(
+  operation: () => Promise<T>,
+  retryable: (error: unknown) => boolean,
+  retries = 7,
+  attempt = 0,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (attempt >= retries || !retryable(error)) {
+      throw error;
+    }
+    await delay(Math.min(10 * 2 ** attempt, 200) * (0.5 + Math.random()));
+    return retryContention(operation, retryable, retries, attempt + 1);
+  }
+}
 
 interface LockMetadata {
   pid: number;
@@ -113,11 +132,15 @@ export class ConfigurationStore {
   ): Promise<ManagerConfiguration> {
     return this.withWriteQueue(async () => this.withFileLock(async () => {
       const snapshot = await this.load();
+      // 回调可能原地修改配置, 比较基准必须在调用前保存.
+      const before = snapshot.exists ? JSON.stringify(snapshot.config) : undefined;
       const updated = validateConfiguration(
         await updater(snapshot.config),
         this.credentialFile,
       );
-      await this.writeUnlocked(updated);
+      if (JSON.stringify(updated) !== before) {
+        await this.writeUnlocked(updated);
+      }
       return updated;
     }));
   }
@@ -152,7 +175,11 @@ export class ConfigurationStore {
     await mkdir(dirname(this.filePath), { recursive: true });
     const lockPath = `${this.filePath}.lock`;
     const token = randomUUID();
-    const lockHandle = await this.acquireFileLock(lockPath, token);
+    const lockHandle = await retryContention(
+      () => this.acquireFileLock(lockPath, token),
+      error => error instanceof ConfigurationBusyError,
+      14,
+    );
     try {
       return await operation();
     } finally {
@@ -274,7 +301,11 @@ export class ConfigurationStore {
     }
     await handle.close();
     try {
-      await rename(temporaryPath, this.filePath);
+      await retryContention(
+        () => rename(temporaryPath, this.filePath),
+        error => process.platform === "win32" && isNodeError(error) &&
+          (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES"),
+      );
     } catch (error) {
       try {
         await unlink(temporaryPath);

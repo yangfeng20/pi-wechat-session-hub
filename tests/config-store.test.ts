@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +15,25 @@ import { validateConfiguration, ConfigurationValidationError } from "../src/conf
 async function createTemporaryDirectory(): Promise<string> {
   return mkdtemp(join(tmpdir(), "pi-wechat-session-hub-"));
 }
+
+test("更新首次落盘, 等价更新不重写, 原地修改仍然持久化", async () => {
+  const dir = await createTemporaryDirectory();
+  try {
+    const file = join(dir, "manager.json");
+    const store = new ConfigurationStore(file);
+    await store.update(config => config);
+    await utimes(file, 100, 100);
+    await store.update(config => ({ ...config }));
+    assert.equal((await stat(file)).mtimeMs, 100000);
+    await store.update(config => {
+      config.allowedProjectRoots.push(dir);
+      return config;
+    });
+    assert.deepEqual((await store.load()).config.allowedProjectRoots, [dir]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("配置文件不存在时返回默认配置且不落盘", async () => {
   const temporaryDirectory = await createTemporaryDirectory();

@@ -156,7 +156,11 @@ function createFakeUiWorker(
   return { instanceId: launch.instanceId, state, modelState, pi, context, bridge };
 }
 
-test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录", { timeout: 20000 }, async () => {
+test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录", { timeout: 20000 }, () => verifyReload(false));
+
+test("重载注册遇到持续写锁后自动恢复同一实例的 IPC 连接", { timeout: 29000 }, () => verifyReload(true));
+
+async function verifyReload(blockConfig: boolean): Promise<void> {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-ui-reload-"));
   const agentDirectory = join(temporaryDirectory, "pi-agent");
   const managerDirectory = join(agentDirectory, "wechat-session-manager");
@@ -292,7 +296,20 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
     reloadHooks = createHooks();
     const reloadStart = reloadHooks.get("session_start");
     assert.ok(reloadStart);
+    const lock = configStore.filePath + ".lock";
+    if (blockConfig) {
+      await configStore.update(config => {
+        delete config.defaultProject;
+        return config;
+      });
+      await writeFile(lock, JSON.stringify({ pid: process.pid, token: "external" }), { flag: "wx" });
+    }
     await reloadStart({ reason: "reload" }, sessionContext);
+    if (blockConfig) {
+      assert.ok(notices.some(notice => notice.includes("自动重试")), notices.join(" | "));
+      assert.equal(state.piWechatUiWorkerBridge?.getDiagnostics().state, "disconnected");
+      await rm(lock);
+    }
 
     assert.equal(
       notices.some((notice) => notice.includes("无法安全读取 UI worker launch record")),
@@ -316,6 +333,37 @@ test("已启动 UI worker 在 /reload 后复用已消费的一次性启动记录
     restoreEnvironment("PI_WECHAT_MANAGER_DIR", previousEnvironment.directory);
     restoreEnvironment("PI_WECHAT_MANAGER_LAUNCH_ID", previousEnvironment.launchId);
     restoreEnvironment("PI_WECHAT_MANAGER_PIPE", previousEnvironment.pipe);
+  }
+}
+
+test("没有授权时停止注册, 切换与退出都取消等待中的恢复", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-registration-"));
+  const store = new ConfigurationStore(join(dir, "config.json"));
+  const bridge = new UiWorkerExtensionBridge(undefined, new ProjectService(store), dir);
+  const context = {
+    sessionManager: {
+      getSessionId: () => "local",
+      getSessionFile: () => join(dir, "local.jsonl"),
+      getCwd: () => dir,
+    },
+    isIdle: () => true,
+  } as unknown as ExtensionContext;
+  const attach = () => bridge.attach({} as ExtensionAPI, context);
+  try {
+    await assert.rejects(attach(), { code: "project_not_registered" });
+    assert.equal(Reflect.get(bridge, "recoveryTimer"), undefined);
+    await store.update(config => ({ ...config, allowedProjectRoots: [dir] }));
+    await writeFile(store.filePath + ".lock", JSON.stringify({ pid: process.pid, token: "other" }));
+    for (const reason of ["resume", "quit"] as const) {
+      await assert.rejects(attach(), { name: "ConfigurationBusyError" });
+      assert.ok(Reflect.get(bridge, "recoveryTimer"));
+      await bridge.onSessionShutdown({ reason });
+      assert.equal(Reflect.get(bridge, "recoveryTimer"), undefined);
+      assert.equal(bridge.getDiagnostics().sessionId, undefined);
+    }
+  } finally {
+    await bridge.onSessionShutdown({ reason: "quit" });
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

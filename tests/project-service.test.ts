@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, stat, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, stat, rm, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,6 +18,26 @@ async function createProjectFixture(): Promise<{ temporaryDirectory: string; all
   await mkdir(allowedRoot, { recursive: true });
   return { temporaryDirectory, allowedRoot };
 }
+
+test("并发登记同一目录只创建一个项目, 已登记目录在写锁期间仍可只读注册", async () => {
+  const { temporaryDirectory, allowedRoot } = await createProjectFixture();
+  try {
+    const file = join(temporaryDirectory, "manager.json");
+    const store = new ConfigurationStore(file);
+    await store.update(config => ({ ...config, allowedProjectRoots: [allowedRoot] }));
+    const services = Array.from({ length: 10 }, () => new ProjectService(new ConfigurationStore(file)));
+    const register = () => Promise.all(services.map(service => service.ensureProjectForCwd(allowedRoot)));
+    const first = await register();
+    assert.equal(new Set(first.map(project => project.alias)).size, 1);
+    assert.deepEqual(Object.keys((await store.load()).config.projects), [first[0].alias]);
+    await utimes(file, 100, 100);
+    await writeFile(file + ".lock", JSON.stringify({ pid: process.pid, token: "other" }));
+    assert.deepEqual(await register(), first);
+    assert.equal((await stat(file)).mtimeMs, 100000);
+  } finally {
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
 
 test("首次初始化自动授权当前目录, 并按文件夹名称登记项目", async () => {
   const { temporaryDirectory, allowedRoot } = await createProjectFixture();
