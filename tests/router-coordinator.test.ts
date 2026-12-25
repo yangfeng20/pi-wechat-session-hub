@@ -56,6 +56,7 @@ interface EnvironmentOptions {
   modelPending?: boolean;
   sessionLifecycle?: Partial<SessionLifecycleService>;
   review?: boolean;
+  independentTasks?: ConstructorParameters<typeof RouterCoordinator>[0]["independentTasks"];
 }
 
 interface Environment {
@@ -167,6 +168,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
     return "收到";
   });
   const deps = {
+    independentTasks: options.independentTasks,
     ...(options.review ? { reviews } : {}),
     smartRouter: fakeService as unknown as SmartRouterService,
     attachmentService: new InboundAttachmentService(directory, options.download ?? (async () => TEST_PNG)),
@@ -204,6 +206,32 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
 }
 
 const correction = "修改一下吧，年度工作梳理不要提。然后还有ma的一个需求，目前是在开发中。";
+
+test("独立任务只接受当轮候选和原文要求, 不派发默认会话, 重复消息不重跑", async t => {
+  const calls: unknown[] = [];
+  const decision = { kind: "task" as const, turnId: "one", createdAt: Date.now(), taskId: "links",
+    additionalInstructions: "只查首页" };
+  const env = await createEnvironment(t, {
+    plan: { kind: "task", decision },
+    independentTasks: {
+      candidates: async () => [
+        { taskId: "links", name: "文档链接-{date}", aliases: ["检查文档链接"] },
+        { taskId: "images", name: "图片整理", aliases: ["整理图片"] },
+      ],
+      inbound: async input => { calls.push(input); return "已受理"; },
+    },
+  });
+  const msg = { routeId: "wx", messageId: "run", text: "帮我检查文档链接, 只查首页" };
+  assert.match(await env.coordinator.coordinate(msg), /已受理/);
+  await env.coordinator.coordinate(msg);
+  assert.deepEqual(env.contexts[0].tasks?.map(t => t.taskId), ["links"]);
+  assert.match(buildRouterTurnEnvelope("t", msg.text, "business", env.contexts[0]), /检查文档链接/);
+  for (const text of ["帮我检查文档链接", "不要检查文档链接, 只查首页", "如何检查文档链接, 只查首页", "整理图片, 只查首页"]) {
+    assert.match(await env.coordinator.coordinate({ ...msg, text, messageId: text }), /未执行/);
+  }
+  assert.deepEqual(calls, [{ taskId: "links", additionalInstructions: "只查首页" }]);
+  assert.deepEqual(env.targetPrompts, []);
+});
 
 async function reviewFixture(t: TestContext) {
   const env = await createEnvironment(t, { review: true, plan: dispatch("shortlink", correction) });

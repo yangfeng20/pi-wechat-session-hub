@@ -47,6 +47,7 @@ Hub 先识别管理指令和审核回复. 需要分派的普通消息交给路�
 - `router_create_session(project, name?, mode?, task?)` 默认创建后台会话; 只有用户明确要求前台/可见/UI 时才传 `mode=ui`. 项目不明确时必须先询问用户, 不接受任意路径, 也不会静默回退到默认项目. `task` 是新会话实际收到的任务正文, 不发送“创建会话”命令原文. 创建成功后切换 smart 默认工作目标, 微信入口不变.
 - `router_resume_session(sessionId, task?)` 优先复用活跃实例, 离线时按保存的前台或后台模式恢复, 前台不可用时不自动降级; 可附带任务正文并切换默认工作目标, 微信入口不变.
 - `router_stop_session(sessionId, force?)` 与 `/stop [索引或名称]` 关闭指定工作会话的全部前后台实例, 不触发前台退出后的后台接管; 复核无活跃实例后清理对应默认目标与失效 route 绑定, 已落盘会话仍可恢复, 无 transcript 的空会话明确提示不能恢复. 任一实例正在执行任务时拒绝普通关闭; 只有用户明确说强制关闭/强制停止或命令带 `--force` 才允许中断后关闭, Hub 不会仅凭 AI 的 `force` 参数放行.
+- `router_run_task(taskId, additionalInstructions?)` 按本轮独立任务候选提交一次运行请求. 只允许本条消息中的附加要求, 不改变默认会话和定时计划. 详见[独立任务](../decisions/independent-tasks.md).
 - `router_abort_session(sessionId?)` 与 `/abort [索引或名称]` 仅中断正在执行的任务并保留会话活跃, 无任务时明确告知. smart 模式无参数目标是默认工作会话, direct 模式是当前绑定会话. 不能关闭或中断智能路由入口自身.
 - `/abort` 与 `/stop` 作为优先控制命令在当前长任务等待期间立即处理, 不会排在业务回复之后造成死锁; 仍复用持久 messageId 去重, 其他普通消息保持原有 FIFO 顺序.
 

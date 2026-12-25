@@ -45,6 +45,7 @@ test("只有本轮成功决策工具回执能替代最终文本", () => {
     "router_create_session",
     "router_resume_session",
     "router_review_decide",
+    "router_run_task",
     "router_stop_session",
     "router_abort_session",
   ]) {

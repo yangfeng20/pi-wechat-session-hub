@@ -43,6 +43,7 @@ export const ROUTER_TURN_TTL_MS = 5 * 60 * 1000;
 
 /** 协调器从路由轮次得到的结构化计划。 */
 export type RouterPlan = { notice?: string } & (
+  | { kind: "task"; decision: Extract<RouterDecision, { kind: "task" }> }
   | { kind: "review"; decision: Extract<RouterDecision, { kind: "review" }> }
   | { kind: "dispatch"; decision: Extract<RouterDecision, { kind: "dispatch" }>; intentHint: RouterIntentHint }
   | { kind: "ask"; decision: Extract<RouterDecision, { kind: "ask" }> }
@@ -667,7 +668,12 @@ export class SmartRouterService {
     }
     if (decision.turnId !== turnId) return false;
     let normalized: RouterDecision;
-    if (decision.kind === "review") {
+    if (decision.kind === "task") {
+      const extra = decision.additionalInstructions;
+      if (turn.hasAttachments || !turn.taskIds?.includes(decision.taskId) ||
+          (extra && (extra.length > 2000 || !turn.originalMessage.includes(extra)))) return false;
+      normalized = decision;
+    } else if (decision.kind === "review") {
       if (!turn.reviews?.some(item => item.reviewId === decision.reviewId && item.version === decision.version) ||
           !["approve", "request_changes", "cancel", "reject"].includes(decision.decision)) return false;
       normalized = decision;
@@ -811,6 +817,7 @@ export class SmartRouterService {
     const active = this.beginTurn(routerSession.sessionId, text, intentHint, turnId, originalMessage);
     active.hasAttachments = !!context?.attachmentKinds?.length;
     active.reviews = context?.reviews ?? [];
+    active.taskIds = context?.tasks?.map(task => task.taskId);
     try {
       const owner = await this.workerManager.getAvailableOwner?.(routerSession.sessionId);
       const reply = await this.promptWithFallback(
@@ -1057,6 +1064,8 @@ function toDecisionPlan(decision: RouterDecision, intentHint: RouterIntentHint):
   switch (decision.kind) {
     case "dispatch":
       return { kind: "dispatch", decision, intentHint };
+    case "task":
+      return { kind: "task", decision };
     case "review":
       return { kind: "review", decision };
     case "ask":

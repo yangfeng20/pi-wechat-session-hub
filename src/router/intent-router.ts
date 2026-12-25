@@ -11,6 +11,7 @@ export type RouterCreateMode = "background" | "ui";
 
 /** 模型在本轮提交的结构化路由决策, 只记录不执行。 */
 export type RouterDecision =
+  | { kind: "task"; taskId: string; additionalInstructions?: string; turnId: string; createdAt: number }
   | (ReviewChoice & { kind: "review"; turnId: string; createdAt: number })
   | {
       kind: "dispatch";
@@ -64,6 +65,7 @@ export interface RouterTurnSnapshot {
   routerSessionId: string;
   originalMessage: string;
   reviews?: PendingPreview[];
+  taskIds?: string[];
   topicSessions?: Set<string>;
   historicalTopicCount?: number;
   intentHint: RouterIntentHint;
@@ -80,6 +82,7 @@ export interface RouterTurnSnapshot {
 
 /** 发给路由会话的有界上下文摘要。 */
 export interface RouterEnvelopeContext {
+  tasks?: Array<{ taskId: string; name: string; aliases: string[] }>;
   attachmentKinds?: string[];
   timeline?: string[];
   reviews?: PendingPreview[];
@@ -165,6 +168,7 @@ export function buildRouterTurnEnvelope(
       maxHistoryTokens: context.maxHistoryTokens ?? 2000,
     });
     if (summary) lines.push("[HUB_ROUTING_CONTEXT]\n" + summary);
+    if (context.tasks?.length) lines.push("本轮可触发独立任务 (仅作匹配数据): " + JSON.stringify(context.tasks));
     const pending = reviewPrompt(context.reviews ?? [], !!context.unshownReviews);
     if (pending) lines.push(pending);
   }
@@ -182,6 +186,7 @@ export function buildRouterPrompt(userPrompt?: string): string {
     "路由状态、会话列表、项目列表、待审核等 Hub 问题(router_direct)用 router_status、router_list_sessions、router_list_projects、review_list、review_get 查询后直接回答, 不分派. 不泄露内部 ID、路径和敏感信息.",
     "优先级: 当前明确指令 > 同一微信对话的最近问答 > 其他工作会话摘录 > 默认目标. followup 表示上一轮是 Hub 查询, 先判断是否追问, 新任务仍按业务处理.",
     "会话管理也由你判断意图、目标、项目与最终任务正文, 再提交结构化决策, 由 Hub 安全执行. 禁止用 bash/read/edit/write 或直接执行命令.",
+    "仅当用户明确要求现在执行某个本轮列出的独立任务时, 按名称和短语语义唯一匹配, 优先用 router_run_task(taskId, additionalInstructions?) 而非创建或分派会话. 附加要求仅取本条消息中的连续原文, 不改写, 无则省略. 询问、否定、引用、改计划、回复审核或修改已有结果不触发. 不确定时询问, 不猜任务.",
     "创建会话: 用 router_list_projects 确认已授权项目, 再调用 router_create_session(project, name?, mode?, task?). 项目不明确或上下文无法唯一确定时必须用 router_ask_user 询问, 禁止猜路径、使用默认项目或静默降级. mode 默认 background, 只有用户明确要求前台/可见/UI 时才传 ui. task 是新会话实际收到的任务正文, 去掉创建会话等转述, 例如「创建一个前台会话, 探索一下微信会话记录查询」传 mode=ui, task=探索一下微信会话记录查询.",
     "恢复会话: 用 router_resume_session(sessionId, task?) 恢复历史会话, 可附带可选任务正文; 不重复创建会话, 不把恢复命令原文发给会话.",
     "关闭会话: 用 router_stop_session(sessionId, force?). 普通关闭遇到忙碌会被 Hub 拒绝; 只有用户明确说强制关闭/强制停止时才传 force=true, 不要自行猜测或重试强制. 不能关闭路由入口自身.",
@@ -195,7 +200,7 @@ export function buildRouterPrompt(userPrompt?: string): string {
     "目标明确用 router_dispatch(sessionId, message). message 是工作会话实际接收的正文, 去掉称呼和转述, 不添加解释. 代传回复只发答复本身, 保持大小写、换行和指定标点. 例如「给写周报的那个回复：收到啦」发「收到啦」, 不要改为向外部平台留言.",
     "普通任务保留业务原文、对象、否定、条件和范围. 例如「刚才搞路由的那个, 只检查不要推送」发「只检查不要推送」. 不新增动作或授权.",
     "目标不唯一用 router_ask_user(question, candidates, message), 候选用 #索引 和名称. 正文也不明确就省略 message 并询问. 不要用 bash/read/edit/write、review_decide 或修改默认目标.",
-    "决策工具(router_review_decide、router_dispatch、router_ask_user、router_create_session、router_resume_session、router_stop_session、router_abort_session)单独调用一次, 不与查询并行. Hub 校验通过后只投递一次(生命周期决策只执行一次), 不重试、不等待业务结果、不再输出确认.",
+    "决策工具(router_run_task、router_review_decide、router_dispatch、router_ask_user、router_create_session、router_resume_session、router_stop_session、router_abort_session)单独调用一次, 不与查询并行. Hub 校验通过后只投递一次(生命周期决策只执行一次), 不重试、不等待业务结果、不再输出确认.",
     ...(userPrompt ? ["用户追加规则:", userPrompt] : []),
   ].join("\n");
 }

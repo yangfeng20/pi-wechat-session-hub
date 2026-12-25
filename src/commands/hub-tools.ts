@@ -251,6 +251,21 @@ export function registerHubTools(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "router_run_task",
+    label: "运行独立任务",
+    description: "仅智能路由提交一次明确的立即运行请求. 使用本轮目录中的任务 ID, 本次要求仅摘取用户原文.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, maxLength: 64 }),
+      additionalInstructions: Type.Optional(Type.String({ maxLength: 2000 })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return decisionResult(currentTurnId, await requestHub({
+        ...params, operation: "router_run_task", turnId: currentTurnId,
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+      }));
+    },
+  });
+  pi.registerTool({
     name: "router_review_decide",
     label: "回复微信审核",
     description: "仅提交本轮微信用户对已送达审核版本的明确决定. 修改意见由 Hub 使用用户原文, 歧义时先澄清.",
@@ -391,6 +406,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     "review_list",
     "review_get",
     "router_dispatch",
+    "router_run_task",
     "router_review_decide",
     "router_ask_user",
     "router_create_session",
@@ -414,7 +430,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     if (decisionTools.has(event.toolName)) return;
     return {
       block: true,
-      reason: "当前是 Hub 路由决策轮次, 禁止执行业务、审核写或切换等副作用。只能提交 router_dispatch / router_ask_user 决策, 或用只读路由工具回答 Hub 元问题。",
+      reason: "当前是 Hub 路由决策轮次, 禁止执行业务、审核写或切换等副作用。只能提交受控路由决策, 或用只读路由工具回答 Hub 元问题。",
     };
   });
 
@@ -425,7 +441,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
         summary: [
           "你是 Hub 智能路由会话。",
           "保留以下不可丢失规则:",
-          "1. 当前会话只负责理解用户意图、提交 router_dispatch / router_ask_user 决策或向用户澄清, 不直接承担业务开发。",
+          "1. 当前会话只负责理解用户意图、提交受控路由决策或向用户澄清, 不直接承担业务开发。",
           "2. 无法唯一判断目标会话时必须询问用户, 不能猜测转发。",
           "3. 智能路由入口与默认工作目标是两个不同概念。",
           "4. 路由决策期禁止业务、审核写或切换副作用。",

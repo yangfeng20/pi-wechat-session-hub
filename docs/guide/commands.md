@@ -54,7 +54,7 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 /router on|off|status
 /renew
 /task list
-/task run <任务ID>
+/task run <任务ID> [本次要求]
 /router model [list|status|default|previous|关键词或完整provider/id|序号]
 /watch [--all]
 /status
@@ -77,7 +77,7 @@ Windows 自动启动默认关闭; 开启后在当前用户登录 Windows 时使�
 | `/router on\|off\|status` | 是/否 | 开启、关闭或查看智能路由模式 |
 | `/renew` | **否** | 续命通知通道并补发积压通知, 不触发会话与模型 |
 | `/task list` | 否 | 查看独立任务及暂停状态 |
-| `/task run <任务ID>` | 是 | 新建后台会话执行一次, 保持原计划和当前会话不变 |
+| `/task run <任务ID> [本次要求]` | 是 | 新建后台会话执行一次, 本次要求不写回定时计划, 不切换当前会话 |
 | `/router model` | 视参数而定 | 查询或切换路由模型 |
 | `/watch` | 否 | 默认总览「打开着」的会话; `--all` 查看全部历史会话 |
 | `/status` | 否 | 展示 Hub、当前会话与 UI 模式可用性 |

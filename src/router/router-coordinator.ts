@@ -49,6 +49,16 @@ export interface RouterCoordinateInput {
   text: string;
 }
 
+/** 只给模型提供本条原文提及的候选, 不依据历史消息单独启动任务. */
+function mentionsTask(text: string, task: { taskId: string; name: string; aliases: string[] }): boolean {
+  const request = text.trim().split(/[，,。！!；;\n]/u, 1)[0];
+  if (/^(?:请)?(?:不要|别|不用|取消|暂停|停止|修改|如果|假如)|[?？]|(?:怎么|如何|能否|是否|什么时候)/u.test(request)) return false;
+  const terms = [task.name.replaceAll("{date}", ""), ...task.aliases];
+  return request.split(/[^a-z0-9_-]+/iu).includes(task.taskId) ||
+    terms.some(term => term.match(/[\p{L}\p{N}]+/gu)?.some(word =>
+      word.length >= 2 && (request.includes(word) || request.includes(word.slice(-2)))));
+}
+
 /**
  * 智能路由投递协调器。
  *
@@ -72,6 +82,7 @@ export class RouterCoordinator {
     configStore: ConfigurationStore;
     sessionLifecycle?: SessionLifecycleService;
     reviews?: ReviewService;
+    independentTasks?: Pick<import("../lifecycle/independent-tasks.ts").IndependentTasks, "candidates" | "inbound">;
   }) {}
 
   /**
@@ -123,6 +134,10 @@ export class RouterCoordinator {
     const context = await this.buildContext(input.routeId, input.messageId, receivedAt);
     const hasAttachments = !!input.attachments?.length;
     if (hasAttachments) context.attachmentKinds = input.attachments?.map(item => item.kind);
+    if (!hasAttachments && this.options.independentTasks && !input.text.trim().startsWith("/")) {
+      const list = await this.options.independentTasks.candidates().catch(() => []);
+      context.tasks = list.filter(task => mentionsTask(input.text, task)).slice(0, 12);
+    }
     const clarificationReply = hasAttachments ? undefined : await this.matchClarification(input.routeId, input.text);
     if (clarificationReply && context.reviewGuard) return REVIEW_CLARIFY;
     if (clarificationReply) {
@@ -200,6 +215,23 @@ export class RouterCoordinator {
       await this.finish(key, "delivered", undefined, undefined, input.text, "meta", reply);
       return reply;
     }
+    if (plan.kind === "task") {
+      const { taskId, additionalInstructions } = plan.decision;
+      const explicitRerun = /^(?:请|帮我|请帮我)?(?:重新生成|重新运行|重新执行|重跑|再跑)/u.test(input.text.trim());
+      if (context.reviewGuard && !explicitRerun) {
+        const notice = "有待审核内容. 若要独立运行新任务, 请用 /task run <任务ID> [本次要求]. 未执行.";
+        await this.finish(key, "delivered", undefined, undefined, input.text, "meta", notice);
+        return notice;
+      }
+      const valid = context.tasks?.some(t => t.taskId === taskId) &&
+        (!additionalInstructions || input.text.includes(additionalInstructions));
+      const reply = valid && this.options.independentTasks
+        ? await this.options.independentTasks.inbound({ taskId, additionalInstructions }, input.routeId, input.messageId, receivedAt)
+        : undefined;
+      const result = reply ?? "任务或附加要求未确认, 未执行. 请用 /task list 核对.";
+      await this.finish(key, "delivered", undefined, undefined, input.text, "meta", result);
+      return result;
+    }
     if (context.reviewGuard && plan.kind !== "meta") {
       const decision = plan.kind === "none" ? undefined : plan.decision;
       const target = decision && "sessionId" in decision && decision.sessionId
@@ -238,7 +270,7 @@ export class RouterCoordinator {
   }
 
   /** 执行一份已锁定的路由决策, 结果与模型切换通知分开生成. */
-  private async applyPlan(input: RouterCoordinateInput, key: string, turnId: string, plan: Exclude<RouterPlan, { kind: "review" }>): Promise<string> {
+  private async applyPlan(input: RouterCoordinateInput, key: string, turnId: string, plan: Exclude<RouterPlan, { kind: "review" | "task" }>): Promise<string> {
     if (plan.kind === "meta") {
       await this.finish(key, "delivered", undefined, undefined, input.text, "meta", plan.reply);
       return plan.reply;

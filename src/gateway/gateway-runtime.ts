@@ -280,7 +280,7 @@ export class GatewayRuntime extends EventEmitter {
       const routerCoordinator = new RouterCoordinator({
         attachmentService,
         smartRouter, store: routerStore, registry, workerManager: gatewayWorkerManager,
-        configStore: options.configStore, sessionLifecycle, reviews: reviewService,
+        configStore: options.configStore, sessionLifecycle, reviews: reviewService, independentTasks,
       });
       channel = new IlinkChannelAdapter(
         api,
@@ -526,6 +526,14 @@ export class GatewayRuntime extends EventEmitter {
         throw new Error("恢复会话决策未被接受: 轮次缺失或过期、重复决策, 或目标为路由会话自身。");
       }
       return { accepted: true, message: "恢复会话决策已记录, Hub 将在路由结束后恢复并切换默认目标。" };
+    }
+    if (operation === "router_run_task") {
+      const turnId = readRequiredString(payload, "turnId");
+      if (!this.smartRouter.recordDecision(sourceSessionId, turnId, {
+        kind: "task", turnId, taskId: readRequiredString(payload, "taskId"), createdAt: Date.now(),
+        additionalInstructions: readOptionalString(payload, "additionalInstructions"),
+      })) throw new Error("任务或补充要求不在本轮允许范围内, 未执行.");
+      return { accepted: true, message: "已记录任务意图, 由 Hub 复核后执行." };
     }
     if (operation === "router_review_decide") {
       const turnId = readRequiredString(payload, "turnId");

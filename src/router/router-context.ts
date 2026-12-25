@@ -51,6 +51,7 @@ export function parseRouterTurnId(prompt: string): string | undefined {
 
 /** 受控路由轮次允许提交并终止本轮的结构化决策工具. */
 const ROUTER_DECISION_TOOLS = new Set([
+  "router_run_task",
   "router_review_decide",
   "router_dispatch",
   "router_ask_user",

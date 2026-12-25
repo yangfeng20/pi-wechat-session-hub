@@ -16,7 +16,7 @@
 
 ## 3. 每周检查文档, 临时再跑一次
 
-按[独立任务指南](../decisions/independent-tasks.md)配置示例, 替换项目、模型并将 `paused` 改为 `false`. 发 `/task list` 检查任务, 再发 `/task run weekly-check`. 配置了示例短语后, 也可直接发 "检查文档链接". 受理不等于完成, 用 `/watch` 或 `/last` 查看结果. 不要用 `/retry` 代替手动运行.
+按[独立任务指南](../decisions/independent-tasks.md)配置示例, 替换项目、模型并将 `paused` 改为 `false`. 发 `/task list` 检查任务, 再发 `/task run weekly-check`. 配置了示例短语后, 也可直接发 "检查文档链接". 想追加要求时发 `/task run weekly-check 只查首页`, 或在智能路由模式发 "帮我检查文档链接, 只查首页". 受理不等于完成, 用 `/watch` 或 `/last` 查看结果. 不要用 `/retry` 代替手动运行.
 
 ## 4. 修改后再批准
 

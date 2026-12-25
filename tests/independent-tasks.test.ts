@@ -171,9 +171,19 @@ test("微信入口按授权、消息 ID、完整短语隔离, 不读取普通消
   const send = (messageId: string, text: string) => router.receive({ senderId: "tester", messageId, text });
   try {
     await assert.rejects(router.receive({ senderId: "other", messageId: "0", text: "/task run sample" }));
-    assert.match((await send("1", "/task list")).reply ?? "", /sample/);
+    await writeFile(file, JSON.stringify([sample, { ...task, id: "other", paused: true }]));
+    const listing = (await send("1", "/task list")).reply ?? "";
+    assert.match(listing, /共 2 个 · Asia\/Shanghai/);
+    assert.deepEqual(listing.split("\n").filter(line => line.startsWith("|")), [
+      "| 任务 | 执行时间 | 状态 | 任务 ID |",
+      "| --- | --- | --- | --- |",
+      "| 任务 | 每天 18:00 | 启用 | sample |",
+      "| 任务 | 每天 18:00 | 暂停 | other |",
+    ]);
+    assert.doesNotMatch(listing, /\{date\}/);
+    assert.deepEqual(await independentTasks.candidates(), [{ taskId: "sample", name: task.sessionName, aliases: sample.manualAliases }]);
     assert.match((await send("2", "/task run unknown")).reply ?? "", /未找到/);
-    assert.match((await send("3", "/task run sample extra")).reply ?? "", /用法/);
+    assert.match((await send("3", "/task run")).reply ?? "", /用法/);
     assert.equal(await independentTasks.inbound("请检查文档链接", "tester", "4", at, now), undefined);
     assert.match(await independentTasks.inbound("检查文档链接", "tester", "5", at, now + 86400000) ?? "", /跨日/);
     assert.equal(serial, 0);
@@ -185,9 +195,21 @@ test("微信入口按授权、消息 ID、完整短语隔离, 不读取普通消
     assert.match((await send("7", "检查文档链接")).reply ?? "", /已受理/);
     await second;
     assert.deepEqual(calls, ["1:检查 manual", "2:检查 manual"]);
+    const extra = next();
+    assert.match((await send("extra", "/task run sample 仅检查首页\n保留 {date}")).reply ?? "", /已受理/);
+    await extra;
+    assert.match(calls[2], /^3:检查 manual[\s\S]*仅检查首页\n保留 \{date\}$/);
+    const routed = next();
+    assert.match(await independentTasks.inbound({ taskId: "sample", additionalInstructions: "仅检查目录" },
+      "tester", "natural", at, now) ?? "", /已受理/);
+    await routed;
+    assert.match(calls[3], /仅检查目录$/);
+    assert.doesNotMatch(calls[3], /仅检查首页/);
+    assert.match(await independentTasks.inbound("/task run sample", "tester", "natural", at, now) ?? "", /不重复/);
+    assert.match(await independentTasks.inbound("/task run sample " + "长".repeat(2001), "tester", "long", at, now) ?? "", /2000/);
     await writeFile(file, JSON.stringify([{ ...sample, paused: true }]));
     assert.match((await send("8", "检查文档链接")).reply ?? "", /暂停/);
-    assert.equal(serial, 2);
+    assert.equal(serial, 4);
   } finally {
     await independentTasks.stop();
     await lease.release();
