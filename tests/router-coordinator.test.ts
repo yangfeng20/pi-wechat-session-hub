@@ -162,7 +162,7 @@ async function createEnvironment(t: TestContext, options: EnvironmentOptions = {
   const continued: string[] = [];
   const reviews = new ReviewService(new ReviewStore(directory, lease), {
     notifyInteractive: async (notice: { text: string; review?: { reviewId: string; version: number } }) =>
-      history.sent("wx", notice.text, "notice", notice.review),
+      history.sent("wx", notice.text, "notice", notice.review).then(() => ({ kind: "sent" })),
   } as never, { resume: async () => undefined } as never, async (id, message) => {
     continued.push(id + ":" + message);
     return "收到";
@@ -238,11 +238,93 @@ async function reviewFixture(t: TestContext) {
   const input = { title: "工作报告", category: "test", sourceSessionId: "daily", content: "第一条\n年度工作梳理\n第三条",
     continuation: { onChangesRequestedPrompt: "更新当前版本", onApprovePrompt: "仅回执" } };
   const row = await env.reviews.request(input);
-  const plan = (decision: "approve" | "request_changes" = "request_changes") => env.setPlan({
+  const plan = (decision: "approve" | "request_changes" | "discuss" | "cancel" = "request_changes") => env.setPlan({
     kind: "review", decision: { kind: "review", reviewId: row.reviewId, version: 1, decision, turnId: "turn", createdAt: 1 },
   });
   return { ...env, row, plan, input };
 }
+
+test("讨论只回送原文到来源, 不认领、不改版本, 重启不重放, 之后可按原稿批准", async t => {
+  const env = await reviewFixture(t);
+  env.plan("discuss");
+  const question = { routeId: "wx", messageId: "q", text: "第二项的数据从哪来的?\n  先不要改" };
+  const reply = await env.coordinator.coordinate(question);
+  assert.match(reply, /目标会话已完成处理/);
+  await env.history.replied("wx", "q", reply);
+  await env.createCoordinator().coordinate(question);
+  assert.equal(env.targetPrompts.length, 1);
+  assert.equal(env.targetPrompts[0].sessionId, "daily");
+  assert.ok(env.targetPrompts[0].message.endsWith(question.text));
+  assert.equal(env.continued.length, 0);
+  assert.deepEqual(await env.reviews.get(env.row.reviewId), env.row);
+  env.plan("approve");
+  await env.createCoordinator().coordinate({ routeId: "wx", messageId: "a", text: "没问题, 发吧" });
+  assert.equal(env.continued.length, 1);
+  assert.ok(env.continued[0].endsWith("微信用户原话:\n没问题, 发吧"));
+});
+
+test("审稿附带新条件不能按原计划批准, 跨入口、歧义和旧版本不能借讨论派发", async t => {
+  const env = await reviewFixture(t);
+  const msg = { routeId: "wx", text: "通过, 但换个接收方", messageId: "changed" };
+  env.plan("approve");
+  await env.coordinator.coordinate(msg);
+  assert.equal(env.continued.length, 0);
+  env.plan("discuss");
+  await env.coordinator.coordinate({ ...msg, routeId: "other" });
+  await env.coordinator.coordinate({ ...msg, messageId: "discuss" });
+  assert.equal(env.targetPrompts.length, 1);
+  assert.ok(env.targetPrompts[0].message.endsWith(msg.text));
+  assert.equal((await env.reviews.get(env.row.reviewId)).status, "pending");
+  await env.reviews.request({ ...env.input, title: "其他审核" });
+  await env.coordinator.coordinate({ ...msg, messageId: "many" });
+  await env.reviews.update(env.row.reviewId, "新版", undefined, undefined, "daily");
+  await env.coordinator.coordinate({ ...msg, messageId: "old", text: "工作报告的数据哪来的?" });
+  assert.equal(env.targetPrompts.length, 1);
+});
+
+test("有待审稿时独立话题可以继续, 短批准不能误派, 其他回复文字不能伪造审核焦点", async t => {
+  const env = await reviewFixture(t);
+  const send = (text: string) => env.coordinator.coordinate({ routeId: "wx", messageId: text, text });
+  env.setPlan(dispatch("shortlink", "改写后的指令"));
+  await send("短链排查进展如何");
+  assert.equal(env.targetPrompts[0].message, "短链排查进展如何");
+  assert.equal(env.targetPrompts.length, 1);
+  await env.history.sent("wx", "工作报告审核这个词只在普通回复出现", "reply");
+  env.setPlan(dispatch("shortlink", "再看下进展"));
+  await send("再看下进展");
+  await send("通过");
+  assert.equal(env.targetPrompts.length, 2);
+  env.plan("approve");
+  await send("没问题, 发吧");
+  assert.equal(env.continued.length, 0);
+});
+
+test("上一阶段回执不遮住同链的新审核, 其他通知不能继承确认", async t => {
+  const env = await reviewFixture(t);
+  env.plan("approve");
+  const reply = await env.coordinator.coordinate({ routeId: "wx", messageId: "approve", text: "通过" });
+  const page = await env.reviews.request({ ...env.input, title: "页面预览", confirmSubmit: true,
+    parent: { reviewId: env.row.reviewId, version: 1 } });
+  await env.history.replied("wx", "approve", reply);
+  env.setPlan({ kind: "review", decision: { kind: "review", reviewId: page.reviewId, version: 1,
+    decision: "approve", turnId: "t", createdAt: 1 } });
+  await env.createCoordinator().coordinate({ routeId: "wx", messageId: "submit", text: "确认提交" });
+  assert.equal((await env.reviews.get(page.reviewId)).status, "continued");
+  assert.equal(env.continued.length, 2);
+});
+
+test("确认提交仍须原文明确, 智能模式审核序号必须与真实目标匹配", async t => {
+  const env = await reviewFixture(t);
+  const next = await env.reviews.request({ ...env.input, title: "最终稿", confirmSubmit: true });
+  env.setPlan({ kind: "review", decision: { kind: "review", reviewId: next.reviewId,
+    version: 1, decision: "approve", turnId: "t", createdAt: 1 } });
+  const index = next.number!;
+  for (const text of ["通过 最终稿", "确认提交", "确认提交 " + env.row.number, "确认提交 " + index]) {
+    await env.coordinator.coordinate({ routeId: "wx", messageId: text, text });
+  }
+  assert.equal(env.continued.length, 1);
+  assert.ok(env.continued[0].endsWith("确认提交 " + index));
+});
 
 test("微信审核通知重启后可见, 即使模型误派或保存候选也不能让修改意见进入工作会话", async t => {
   const env = await reviewFixture(t);
@@ -355,6 +437,34 @@ test("自然语言修改只续接审核来源一次, 即使消息重复或其他
   assert.equal(env.targetPrompts.length, 0);
 });
 
+test("查询和提醒后可继续追问、明确取消或修改, 不凭失焦短句批准", async t => {
+  for (const [decision, text] of [["discuss", "第二条是哪来的?"], ["cancel", "取消"],
+      ["request_changes", "修改: 去掉第二条"], ["approve", "通过"]] as const) {
+    const env = await reviewFixture(t);
+    await env.history.replied("wx", "list", "已列出任务");
+    await env.history.sent("wx", "仍待审核", "notice");
+    env.plan(decision);
+    await env.createCoordinator().coordinate({ routeId: "wx", messageId: "next", text });
+    const row = await env.reviews.get(env.row.reviewId);
+    assert.equal(row.status, decision === "cancel" ? "cancelled" : decision === "request_changes" ? "revision_requested" : "pending");
+    assert.equal(env.targetPrompts.length, decision === "discuss" ? 1 : 0);
+    assert.equal(env.continued.length, decision === "request_changes" ? 1 : 0);
+  }
+});
+
+test("审核焦点下独立工作不需指定会话, 不采用模型额外添加的动作", async t => {
+  const env = await reviewFixture(t);
+  const plan = dispatch("shortlink", "检查后发布");
+  if (plan.kind !== "dispatch") assert.fail();
+  plan.decision.independent = true;
+  env.setPlan(plan);
+  const text = "查一下今天有没有新增问题";
+  await env.coordinator.coordinate({ routeId: "wx", messageId: "independent", text });
+  assert.equal(env.targetPrompts[0].message, text);
+  assert.equal(env.continued.length, 0);
+  assert.equal((await env.reviews.get(env.row.reviewId)).status, "pending");
+});
+
 test("审批须有明确授权, 拒绝猜测、旧版本、多单歧义和过早回复", async t => {
   const env = await reviewFixture(t);
   env.plan("approve");
@@ -369,7 +479,7 @@ test("审批须有明确授权, 拒绝猜测、旧版本、多单歧义和过早
   more.plan("approve");
   await more.reviews.request({ ...more.input, title: "另一份" });
   await more.coordinator.coordinate({ routeId: "wx", messageId: "ambiguous", text: "没问题, 发吧" });
-  await more.reviews.update(more.row.reviewId, "新内容");
+  await more.reviews.update(more.row.reviewId, "新内容", undefined, undefined, "daily");
   await more.coordinator.coordinate({ routeId: "wx", messageId: "changed", text: "通过 工作报告" });
   assert.equal(more.continued.length, 0);
 });

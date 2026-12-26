@@ -189,7 +189,7 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
     assert.doesNotMatch(helpText, /--page/);
     for (const [topic, expected] of [
       ["sessions", "/abort 12"], ["watch", "子代理运行中"], ["router", "/router model list"],
-      ["task", "independent-tasks.json"], ["review", "修改 2:"], ["examples", "/last 12"],
+      ["task", "independent-tasks.json"], ["review", "修改 1002:"], ["examples", "/last 12"],
     ] as const) {
       const answer = await router.receive({
         messageId: "wx-help-" + topic,
@@ -1735,7 +1735,7 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
     const replay = await router.receive(approve);
     assert.equal(replay.duplicate, true);
     assert.equal(prompts.length, 1, "同一 messageId 重放不应二次续接");
-    assert.equal((await reviewStore.read()).records[first.reviewId].status, "completed");
+    assert.equal((await reviewStore.read()).records[first.reviewId].status, "continued");
 
     // 新待审核单存在时重放旧"通过", 不得误批下一单。
     const second = await reviewService.request({
@@ -1766,7 +1766,7 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
     });
     const ambiguous = await router.receive({ messageId: "rv-ambiguous", senderId: "wx-reviewer", text: "通过" });
     assert.equal(ambiguous.state, "completed");
-    assert.match(replies.at(-1)?.text ?? "", /请补充标题或序号/u);
+    assert.match(replies.at(-1)?.text ?? "", /请补充标题或审核编号/u);
     assert.equal((await reviewStore.read()).records[third.reviewId].status, "pending");
     assert.equal(prompts.length, 1 + businessInputs.length);
 
@@ -1778,6 +1778,33 @@ test("审核回复纳入 durable queue 去重, 重放与歧义不会二次审核
     await lease.release();
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
+});
+
+test("智能模式的审核、复合原话和任务别名先到路由, 斜杠任务仍直接执行", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-smart-inbound-"));
+  const lease = await GatewayLease.acquire(dir);
+  t.after(async () => {
+    await lease.release();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const configStore = new ConfigurationStore(join(dir, "manager.json"));
+  await configStore.update(config => ({ ...config, wechat: { ...config.wechat, authorizedUserId: "wx" } }));
+  const registry = new ManagerRegistry(dir, lease);
+  await registry.setRouterState({ mode: "smart", routerSessionId: "entry", updatedAt: new Date().toISOString() });
+  await registry.setRoute("wx", { sessionId: "entry", workerInstanceId: "i", generation: 1, updatedAt: new Date().toISOString() });
+  const routed: string[] = [];
+  const direct: string[] = [];
+  const router = new GatewayCommandRouter({
+    configStore, registry, lease, projectService: new ProjectService(configStore), queue: new DurableMessageQueue(dir, lease),
+    workerManager: {} as never, smartRouter: {} as never,
+    reviewService: { listPending: async () => [] } as never,
+    routerCoordinator: { coordinate: async ({ text }: { text: string }) => { routed.push(text); return "收到"; } } as never,
+    independentTasks: { inbound: async value => { direct.push(String(value)); return "收到"; } },
+  });
+  const messages = ["通过", "通过, 但先确认目标", "修改: 第二条不要提", "重新生成本期稿件"];
+  for (const text of [...messages, "/task list"]) await router.receive({ senderId: "wx", messageId: text, text });
+  assert.deepEqual(routed, messages);
+  assert.deepEqual(direct, ["/task list"]);
 });
 
 test("会话生命周期服务统一支持项目查询、创建、恢复、关闭、中断与路由入口保护", async () => {

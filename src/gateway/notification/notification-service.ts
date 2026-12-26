@@ -3,7 +3,9 @@ import type { IlinkReplyContext } from "../channel-types.ts";
 import { IlinkApiClient } from "../wechat-ilink/api-client.ts";
 import { readFile, rename, unlink, open } from "node:fs/promises";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, isAbsolute } from "node:path";
+import { createHash } from "node:crypto";
+import { detectImageMime, MAX_IMAGE_BYTES } from "../inbound-images.ts";
 import {
   ContextTokenStore,
   ContextTokenStoreError,
@@ -119,6 +121,7 @@ export class NotificationService {
     private readonly backlogFilePath?: string,
     private readonly onSent?: (routeId: string, text: string, kind: "notice",
       review?: BackloggedNotification["review"], source?: string) => Promise<void>,
+    private readonly onReviewReplay?: (ref: NonNullable<BackloggedNotification["review"]>, full: boolean) => Promise<void>,
   ) {}
 
   /**
@@ -128,6 +131,32 @@ export class NotificationService {
    */
   get backlogCount(): number {
     return this.backlog.length;
+  }
+
+  /** 图片即时发送, 不把图片路径或字节写入队列. */
+  async sendImage(path: string): Promise<{ messageId: string; sha256: string }> {
+    const record = await this.loadTokenRecord();
+    if (!record || !isTokenFresh(record.receivedAt) ||
+        record.recipientId !== (await this.configStore.load()).config.wechat.authorizedUserId) {
+      throw new Error("请先用已授权的微信账号发消息刷新上下文.");
+    }
+    if (!isAbsolute(path) || /^[\\/]{2}/.test(path)) throw new Error("需要本机图片绝对路径.");
+    try {
+      const file = await open(path, "r");
+      let bytes: Buffer;
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size < 1 || stat.size > MAX_IMAGE_BYTES) throw new Error();
+        bytes = Buffer.alloc(stat.size);
+        if ((await file.read(bytes)).bytesRead !== stat.size || !detectImageMime(bytes)) throw new Error();
+      } finally {
+        await file.close();
+      }
+      const messageId = await this.api.sendImage(record.recipientId, record.contextToken, bytes);
+      return { messageId, sha256: createHash("sha256").update(bytes).digest("hex") };
+    } catch {
+      throw new Error("微信图片未确认送达. 请核实文件格式、大小和微信记录, 不自动重发.");
+    }
   }
 
   /**
@@ -230,8 +259,8 @@ export class NotificationService {
    * @param options 标题、正文与调用方标识。
    * @returns 发送结果。
    */
-  async notifyInteractive(options: Omit<BackloggedNotification, "enqueuedAt">): Promise<NotificationSendResult> {
-    return this.notifyInternal(options, true);
+  async notifyInteractive(options: Omit<BackloggedNotification, "enqueuedAt">, immediate = false): Promise<NotificationSendResult> {
+    return this.notifyInternal(options, true, immediate);
   }
 
   /**
@@ -244,6 +273,7 @@ export class NotificationService {
   private async notifyInternal(
     options: { title?: string; text: string; source?: string },
     interactive: boolean,
+    immediate = false,
   ): Promise<NotificationSendResult> {
     const body = composeNotificationBody(options, interactive);
     if (!isNotificationTextValid(body)) {
@@ -251,9 +281,11 @@ export class NotificationService {
     }
     const record = await this.loadTokenRecord();
     if (!record) {
+      if (immediate) return { kind: "dropped", code: "notify_no_context" };
       return this.handleUnavailable(options, interactive);
     }
     if (!isTokenFresh(record.receivedAt)) {
+      if (immediate) return { kind: "dropped", code: "notify_stale" };
       return this.handleStale(options, interactive);
     }
     try {
@@ -385,17 +417,21 @@ export class NotificationService {
       } catch {
         break;
       }
+      await this.resolveReviews(batch, !summaryMode);
       replayed += batch.length;
       this.backlog = this.backlog.slice(batch.length);
       await this.persistBacklog();
       if (summaryMode) {
         break;
       }
-      if (summaryMode) {
-        break;
-      }
     }
     return replayed;
+  }
+
+  /** 不因状态落盘异常重投已发出的通知. */
+  private async resolveReviews(items: BackloggedNotification[], full: boolean): Promise<void> {
+    const resolve = this.onReviewReplay;
+    if (resolve) await Promise.allSettled(items.flatMap(item => item.review ? [resolve(item.review, full)] : []));
   }
 
   /**
@@ -464,7 +500,8 @@ export class NotificationService {
     }
     this.backlog.push({ ...options, ...(interactive ? { interactive: true } : {}), enqueuedAt: new Date().toISOString() });
     if (this.backlog.length > MAX_BACKLOG_ITEMS) {
-      this.backlog = this.backlog.slice(-MAX_BACKLOG_ITEMS);
+      const removed = this.backlog.splice(0, this.backlog.length - MAX_BACKLOG_ITEMS);
+      await this.resolveReviews(removed, false);
     }
     await this.persistBacklog();
     return { kind: "queued", position: this.backlog.length };

@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { Type } from "typebox";
+import { requestHub } from "./hub-tools.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getManagerDataDirectory } from "../config/paths.ts";
 
@@ -143,6 +144,17 @@ export function registerWechatNotifyTool(pi: ExtensionAPI): void {
     return;
   }
   pi.registerTool({
+    name: "wx_send_image",
+    label: "发送微信图片",
+    description: "仅在获授权时把本机图片作为原生图片发送给用户本人. 不支持远程地址, 最多 8 MiB.",
+    parameters: Type.Object({ imagePath: Type.String({ minLength: 1, description: "本机图片绝对路径" }) }),
+    async execute(_id, params, _signal, _update, ctx) {
+      const details = await requestHub({ operation: "wx_send_image", imagePath: params.imagePath,
+        sourceSessionId: ctx.sessionManager.getSessionId() });
+      return { content: [{ type: "text", text: "微信图片已发送." }], details };
+    },
+  });
+  pi.registerTool({
     name: "wx_notify",
     label: "微信通知",
     description: [
@@ -155,11 +167,16 @@ export function registerWechatNotifyTool(pi: ExtensionAPI): void {
       "Use wx_notify when the user asks to be notified via 微信/WeChat (例如: 构建完微信通知我、发微信告诉我、结果发我微信), or when a long-running task finishes while the user is likely away.",
     ],
     parameters: Type.Object({
+      imagePath: Type.Optional(Type.String({ minLength: 1, description: "可选, 先发送的已授权本机图片绝对路径" })),
       title: Type.String({ description: "通知标题, 例如: 构建完成" }),
       text: Type.String({ description: "通知正文, 一两句话说明结果" }),
       source: Type.Optional(Type.String({ description: "调用方标识, 例如: ci、build-script" })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _update, ctx) {
+      if (params.imagePath) {
+        await requestHub({ operation: "wx_send_image", imagePath: params.imagePath,
+          sourceSessionId: ctx.sessionManager.getSessionId() });
+      }
       const managerDirectory = getManagerDataDirectory();
       const message = await sendNotificationViaIngress(managerDirectory, {
         title: params.title,

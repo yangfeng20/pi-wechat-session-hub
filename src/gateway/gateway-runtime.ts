@@ -231,17 +231,19 @@ export class GatewayRuntime extends EventEmitter {
       });
       const typingIndicator = new IlinkTypingIndicator(api);
       const contextTokenStore = new ContextTokenStore(dataDirectory);
+      const reviewStore = new ReviewStore(dataDirectory, lease);
       const notificationService = new NotificationService(
         api,
         contextTokenStore,
         options.configStore,
         join(dataDirectory, "notification-backlog.json"),
         history.sent.bind(history),
+        reviewStore.resolveQueued.bind(reviewStore),
       );
       await notificationService.restoreBacklog().catch(() => undefined);
       const notificationIngress = new NotificationIngressServer(dataDirectory, notificationService);
       const reviewService = new ReviewService(
-        new ReviewStore(dataDirectory, lease),
+        reviewStore,
         notificationService,
         gatewayWorkerManager,
         (sessionId, message) => smartRouter.promptWithFallback(sessionId, message, undefined, false, false),
@@ -538,7 +540,7 @@ export class GatewayRuntime extends EventEmitter {
     if (operation === "router_review_decide") {
       const turnId = readRequiredString(payload, "turnId");
       const decision = payload.decision;
-      if (decision !== "approve" && decision !== "request_changes" && decision !== "cancel" && decision !== "reject") {
+      if (decision !== "discuss" && decision !== "approve" && decision !== "request_changes" && decision !== "cancel" && decision !== "reject") {
         throw new Error("未知审核动作.");
       }
       const version = payload.version;
@@ -589,6 +591,7 @@ export class GatewayRuntime extends EventEmitter {
       const sessionId = readRequiredString(payload, "sessionId");
       const accepted = this.smartRouter.recordDecision(sourceSessionId, turnId, {
         kind: "dispatch",
+        independent: payload.independent === true,
         message: readRequiredString(payload, "message"),
         turnId: turnId ?? "",
         sessionId,
@@ -622,8 +625,18 @@ export class GatewayRuntime extends EventEmitter {
     if (visible && operation.startsWith("review_") && operation !== "review_list" && operation !== "review_get") {
       throw new Error("路由轮次禁止直接写入审核记录.");
     }
-    if (operation === "review_request") {
+    if (operation === "wx_send_image") {
+      if (visible || !sourceSessionId || !this.notificationService) throw new Error("当前入口无法发送图片.");
+      return this.notificationService.sendImage(readRequiredString(payload, "imagePath"));
+    }
+    if (operation === "review_request" || operation === "review_stage") {
+      const parent = payload.parent as { reviewId: string; version: number } | undefined;
+      if (parent !== undefined && (!parent || typeof parent.reviewId !== "string" || !parent.reviewId ||
+          !Number.isSafeInteger(parent.version) || parent.version < 1)) throw new Error("上一阶段审核参数无效.");
       return this.reviewService.request({
+        ...(payload.confirmSubmit === true ? { confirmSubmit: true } : {}),
+        ...(parent ? { parent: { reviewId: parent.reviewId, version: parent.version } } : {}),
+        ...(payload.imagePath !== undefined ? { imagePath: readRequiredString(payload, "imagePath") } : {}),
         title: readRequiredString(payload, "title"),
         category: readRequiredString(payload, "category"),
         ...(typeof payload.subject === "string" ? { subject: payload.subject } : {}),
@@ -633,11 +646,13 @@ export class GatewayRuntime extends EventEmitter {
         continuation: readContinuation(payload.continuation),
       });
     }
-    if (operation === "review_update") {
+    if (operation === "review_update" || operation === "review_update_image") {
       return this.reviewService.update(
         readRequiredString(payload, "reviewId"),
         readRequiredString(payload, "content"),
         typeof payload.summary === "string" ? payload.summary : undefined,
+        operation === "review_update_image" ? readRequiredString(payload, "imagePath") : undefined,
+        sourceSessionId,
       );
     }
     if (operation === "review_list") {
@@ -662,20 +677,12 @@ export class GatewayRuntime extends EventEmitter {
         throw new Error("审核决定不受支持。");
       }
       this.smartRouter.recordToolCall(sourceSessionId, operation, payload);
-      return this.reviewService.decide(
-        readRequiredString(payload, "reviewId"),
-        decision as "approve" | "request_changes" | "cancel" | "reject",
-        typeof payload.feedback === "string" ? payload.feedback : undefined,
-      );
-    }
-    if (operation === "review_complete") {
-      return this.reviewService.complete(readRequiredString(payload, "reviewId"));
-    }
-    if (operation === "review_fail") {
-      return this.reviewService.fail(
-        readRequiredString(payload, "reviewId"),
-        readRequiredString(payload, "message"),
-      );
+      const row = await this.reviewService.get(readRequiredString(payload, "reviewId"));
+      if (row.sourceSessionId !== sourceSessionId || row.version !== payload.version) {
+        throw new Error("请在审核来源会话核实当前版本后决定.");
+      }
+      return this.reviewService.decide(row.reviewId, decision as NonNullable<ReviewRecord["decision"]>,
+        typeof payload.feedback === "string" ? payload.feedback : undefined, row.version);
     }
     throw new Error("Hub extension 操作不受支持。");
   }

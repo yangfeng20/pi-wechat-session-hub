@@ -14,7 +14,7 @@ import { parseRouterTurnId, registerRouterContext } from "../router/router-conte
  * @param payload 操作和参数。
  * @returns daemon 返回结果。
  */
-async function requestHub(payload: Record<string, unknown>): Promise<unknown> {
+export async function requestHub(payload: Record<string, unknown>): Promise<unknown> {
   return new GatewayControlClient(getManagerDataDirectory()).request("extension", {
     payload,
     responseTimeoutMs: 120000,
@@ -32,6 +32,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     return;
   }
   let routerTurnActive = false;
+  let discussing = false;
   let currentTurnId: string | undefined;
   registerRouterContext(pi, () => currentTurnId);
 
@@ -46,12 +47,19 @@ export function registerHubTools(pi: ExtensionAPI): void {
       subject: Type.Optional(Type.String({ description: "内容主题或日期" })),
       summary: Type.Optional(Type.String({ description: "审核说明和确认后的动作" })),
       content: Type.String({ description: "待审核正文" }),
+      imagePath: Type.Optional(Type.String({ minLength: 1, description: "先发送的本机图片绝对路径" })),
+      confirmSubmit: Type.Optional(Type.Boolean({ description: "仅接受微信明确回复确认提交, 不接受普通通过" })),
+      parent: Type.Optional(Type.Object({ reviewId: Type.String({ minLength: 1 }), version: Type.Integer({ minimum: 1 }) },
+        { description: "同一会话已批准的上一阶段审核和版本" })),
       onApprovePrompt: Type.Optional(Type.String({ description: "用户通过后交回当前来源会话的提示词" })),
       onChangesRequestedPrompt: Type.Optional(Type.String({ description: "用户要求修改后交回当前来源会话的提示词" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const result = await requestHub({
-        operation: "review_request",
+        operation: params.imagePath || params.parent || params.confirmSubmit ? "review_stage" : "review_request",
+        imagePath: params.imagePath,
+        parent: params.parent,
+        confirmSubmit: params.confirmSubmit,
         title: params.title,
         category: params.category,
         ...(params.subject ? { subject: params.subject } : {}),
@@ -77,11 +85,14 @@ export function registerHubTools(pi: ExtensionAPI): void {
     parameters: Type.Object({
       reviewId: Type.String({ description: "Hub 返回的内部审核 ID" }),
       content: Type.String({ description: "新的待审核正文" }),
+      imagePath: Type.Optional(Type.String({ minLength: 1, description: "图片审核必须提供新版图片绝对路径" })),
       summary: Type.Optional(Type.String({ description: "新的审核说明" })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
-        operation: "review_update",
+        operation: params.imagePath ? "review_update_image" : "review_update",
+        sourceSessionId: ctx.sessionManager.getSessionId(),
+        imagePath: params.imagePath,
         reviewId: params.reviewId,
         content: params.content,
         ...(params.summary ? { summary: params.summary } : {}),
@@ -126,6 +137,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     promptSnippet: "Apply an explicit human review decision",
     parameters: Type.Object({
       reviewId: Type.String({ description: "内部审核 ID" }),
+      version: Type.Integer({ minimum: 1, description: "用户明确决定的审核版本" }),
       decision: Type.Union([
         Type.Literal("approve"),
         Type.Literal("request_changes"),
@@ -137,6 +149,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return toolText(await requestHub({
         operation: "review_decide",
+        version: params.version,
         reviewId: params.reviewId,
         decision: params.decision,
         sourceSessionId: ctx.sessionManager.getSessionId(),
@@ -268,11 +281,11 @@ export function registerHubTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "router_review_decide",
     label: "回复微信审核",
-    description: "仅提交本轮微信用户对已送达审核版本的明确决定. 修改意见由 Hub 使用用户原文, 歧义时先澄清.",
+    description: "关联本轮已送达的审核版本. 提问、讨论、附加条件用 discuss 原文续接, 不作决定. 明确的审核决定才用其他选项.",
     parameters: Type.Object({
       reviewId: Type.String(),
       version: Type.Integer({ minimum: 1 }),
-      decision: Type.Union([Type.Literal("request_changes"), Type.Literal("approve"), Type.Literal("cancel"), Type.Literal("reject")]),
+      decision: Type.Union([Type.Literal("discuss"), Type.Literal("request_changes"), Type.Literal("approve"), Type.Literal("cancel"), Type.Literal("reject")]),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return decisionResult(currentTurnId, await requestHub({
@@ -341,11 +354,13 @@ export function registerHubTools(pi: ExtensionAPI): void {
     promptSnippet: "Dispatch a request to a work session",
     parameters: Type.Object({
       sessionId: Type.String({ description: "目标 session ID" }),
+      independent: Type.Optional(Type.Boolean({ description: "仅明确与待审稿无关的独立工作标为 true, 按微信原文投递" })),
       message: Type.String({ minLength: 1, description: "工作会话实际收到的文本. 例如用户说给某个会话回复ok吧, 只填 ok, 不添加解释或引号" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       return decisionResult(currentTurnId, await requestHub({
         operation: "router_dispatch",
+        independent: params.independent,
         message: params.message,
         sessionId: params.sessionId,
         turnId: currentTurnId,
@@ -381,6 +396,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
     currentTurnId = "prompt" in event && typeof event.prompt === "string"
       ? parseRouterTurnId(event.prompt)
       : undefined;
+    discussing = "prompt" in event && typeof event.prompt === "string" && event.prompt.startsWith("[HUB_REVIEW_DISCUSSION]\n");
     routerTurnActive = currentTurnId !== undefined;
     if (!routerTurnActive) return;
     if (!await isRouterSession(ctx.sessionManager.getSessionId())) {
@@ -395,6 +411,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", () => {
+    discussing = false;
     routerTurnActive = false;
     currentTurnId = undefined;
   });
@@ -415,19 +432,24 @@ export function registerHubTools(pi: ExtensionAPI): void {
     "router_abort_session",
   ]);
 
+  const discussionTools = new Set(["review_get", "read"]);
+  const allowedTools = () => discussing ? discussionTools : routerTurnActive ? decisionTools : undefined;
+
   // 只裁剪本次请求, 不修改 Pi 会话持久工具集. 兼容嵌套和扁平工具定义.
   pi.on("before_provider_request", (event) => {
     const payload = event.payload;
-    if (!routerTurnActive || !payload || typeof payload !== "object" || !("tools" in payload) || !Array.isArray(payload.tools)) return;
+    const allowed = allowedTools();
+    if (!allowed || !payload || typeof payload !== "object" || !("tools" in payload) || !Array.isArray(payload.tools)) return;
     return {
       ...payload,
-      tools: payload.tools.filter(tool => decisionTools.has(tool?.function?.name ?? tool?.name)),
+      tools: payload.tools.filter(tool => allowed.has(tool?.function?.name ?? tool?.name)),
     };
   });
 
   pi.on("tool_call", async (event) => {
-    if (!routerTurnActive) return;
-    if (decisionTools.has(event.toolName)) return;
+    const allowed = allowedTools();
+    if (!allowed || allowed.has(event.toolName)) return;
+    if (discussing) return { block: true, reason: "审核讨论只允许读取资料和核实审核内容, 不执行操作." };
     return {
       block: true,
       reason: "当前是 Hub 路由决策轮次, 禁止执行业务、审核写或切换等副作用。只能提交受控路由决策, 或用只读路由工具回答 Hub 元问题。",

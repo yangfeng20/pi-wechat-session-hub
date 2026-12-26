@@ -26,6 +26,41 @@ async function createIlinkFixture(): Promise<{ directory: string; lease: Gateway
   return { directory, lease: await GatewayLease.acquire(directory) };
 }
 
+test("原生图片使用独立上传, 限定 CDN, 不转发鉴权或重试发送", async () => {
+  for (const scenario of ["full", "param", "foreign", "missing"]) {
+    const calls: string[] = [];
+    const client = new IlinkApiClient({
+      credentials: { token: "test-token", baseUrl: "https://ilinkai.weixin.qq.com" },
+      fetcher: async (input, init) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/getuploadurl")) {
+          assert.equal(JSON.parse(String(init?.body)).media_type, 1);
+          return Response.json(scenario === "param" ? { upload_param: "ticket" } : {
+            upload_full_url: scenario === "foreign" ? "https://example.org/" : "https://novac2c.cdn.weixin.qq.com/c2c/upload",
+          });
+        }
+        if (url.startsWith("https://novac2c.cdn.weixin.qq.com/")) {
+          assert.equal(new Headers(init?.headers).has("Authorization"), false);
+          assert.equal(init?.redirect, "error");
+          assert.equal((init?.body as Uint8Array).length, 16);
+          return new Response(null, { headers: { "x-encrypted-param": "ref" } });
+        }
+        const { msg } = JSON.parse(String(init?.body));
+        assert.equal(msg.item_list.length, 1);
+        assert.equal(msg.item_list[0].type, 2);
+        assert.equal(msg.item_list[0].image_item.media.encrypt_query_param, "ref");
+        assert.equal(msg.context_token, "ctx");
+        return Response.json(scenario === "missing" ? {} : { message_id: 123 });
+      },
+    });
+    const sent = client.sendImage("user", "ctx", Buffer.from("image"));
+    if (scenario === "foreign" || scenario === "missing") await assert.rejects(sent);
+    else assert.equal(await sent, "123");
+    assert.equal(calls.length, scenario === "foreign" ? 1 : 3);
+  }
+});
+
 test("iLink client 使用协议头、context_token, 且正文始终只发单 text item", async () => {
   const requests: Array<{ url: string; init: RequestInit }> = [];
   const fetcher: typeof fetch = async (input, init) => {

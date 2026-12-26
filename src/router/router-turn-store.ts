@@ -47,6 +47,7 @@ export interface RouterAttemptRecord {
   turnId?: string;
   status: RouterAttemptStatus;
   attachmentTurn?: boolean;
+  reviewContext?: import("./wechat-history.ts").ReviewRef;
   targetSessionId?: string;
   targetLabel?: string;
   failureReason?: string;

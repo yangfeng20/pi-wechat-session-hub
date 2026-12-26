@@ -2,6 +2,10 @@
  * 通用人工审核对象的生命周期。
  */
 export type ReviewStatus =
+  | "notifying"
+  | "queued"
+  | "continued"
+  | "sending_image"
   | "pending"
   | "revision_requested"
   | "approved"
@@ -32,10 +36,15 @@ export interface ReviewRecord {
   subject?: string;
   summary?: string;
   content: string;
+  /** 固定绑定本版本, 不因其他审核增删而变化. */
+  number?: number;
   version: number;
   status: ReviewStatus;
   sourceSessionId: string;
   sourceSessionFile?: string;
+  confirmSubmit?: boolean;
+  parent?: { reviewId: string; version: number };
+  image?: { messageId: string; sha256: string };
   continuation: ReviewContinuation;
   decision?: "approve" | "request_changes" | "cancel" | "reject";
   feedback?: string;

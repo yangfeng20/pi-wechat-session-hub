@@ -675,7 +675,7 @@ export class SmartRouterService {
       normalized = decision;
     } else if (decision.kind === "review") {
       if (!turn.reviews?.some(item => item.reviewId === decision.reviewId && item.version === decision.version) ||
-          !["approve", "request_changes", "cancel", "reject"].includes(decision.decision)) return false;
+          !["discuss", "approve", "request_changes", "cancel", "reject"].includes(decision.decision)) return false;
       normalized = decision;
     } else if (decision.kind === "dispatch") {
       if (

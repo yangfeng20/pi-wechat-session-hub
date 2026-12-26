@@ -56,19 +56,38 @@ export class ReviewStore {
    * @param input 不含 ID 和时间戳的审核数据。
    * @returns 已持久化记录。
    */
-  async create(input: Omit<ReviewRecord, "reviewId" | "createdAt" | "updatedAt" | "version" | "status">): Promise<ReviewRecord> {
+  async create(input: Omit<ReviewRecord, "reviewId" | "createdAt" | "updatedAt" | "version" | "status">, withImage = false): Promise<ReviewRecord> {
     return this.update((snapshot) => {
+      if (input.parent) {
+        const parent = snapshot.records[input.parent.reviewId];
+        if (!parent || parent.version !== input.parent.version || parent.sourceSessionId !== input.sourceSessionId ||
+            parent.decision !== "approve" || !["executing", "continued", "completed"].includes(parent.status) ||
+            Object.values(snapshot.records).some(child => child.parent?.reviewId === parent.reviewId &&
+              child.parent.version === parent.version && !(child.status === "failed" && !child.decision && !child.image))) {
+          throw new ReviewStoreError("review_stale", "上一阶段未批准、版本不符、来源不符或已有后续审核.");
+        }
+      }
       const now = new Date().toISOString();
       const record: ReviewRecord = {
         ...input,
         reviewId: randomUUID(),
         version: 1,
-        status: "pending",
+        number: nextNumber(snapshot),
+        status: withImage ? "sending_image" : "notifying",
         createdAt: now,
         updatedAt: now,
       };
       snapshot.records[record.reviewId] = record;
       return record;
+    });
+  }
+
+  /** 积压补发只为对应完整版本开放审核, 摘要或淘汰不算送达. */
+  async resolveQueued(ref: Pick<ReviewRecord, "reviewId" | "version">, full: boolean): Promise<void> {
+    await this.updateRecord(ref.reviewId, row => {
+      if (row.status !== "queued" || row.version !== ref.version) return row;
+      return full ? { ...row, status: "pending" }
+        : { ...row, status: "failed", failureMessage: "未补发完整通知, 未开放审批." };
     });
   }
 
@@ -86,7 +105,8 @@ export class ReviewStore {
         throw new ReviewStoreError("review_not_found", `未找到审核记录: ${reviewId}。`);
       }
       const updated = updater(current);
-      const saved = { ...updated, updatedAt: new Date().toISOString() };
+      if (updated === current) return current;
+      const saved = { ...updated, number: updated.version === current.version ? current.number : nextNumber(snapshot), updatedAt: new Date().toISOString() };
       snapshot.records[reviewId] = saved;
       return saved;
     });
@@ -158,6 +178,11 @@ export class ReviewStoreError extends Error {
     super(message);
     this.name = "ReviewStoreError";
   }
+}
+
+/** 旧数据没有编号, 不将过去的位置号解释为新版编号. */
+function nextNumber(snapshot: ReviewSnapshot): number {
+  return Object.values(snapshot.records).reduce((n, row) => Math.max(n, row.number ?? 0), 1000) + 1;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

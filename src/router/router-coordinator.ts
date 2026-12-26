@@ -1,5 +1,6 @@
 import { WorkerTurnAbortedError } from "../runtime/worker-turn.ts";
-import type { ReviewService } from "../review/service.ts";
+import { reviewSelector, type ReviewService } from "../review/service.ts";
+import type { ReviewRecord } from "../review/types.ts";
 import { applyReview, explicitWork, previewContent, REVIEW_CLARIFY } from "./wechat-history.ts";
 import { randomUUID } from "node:crypto";
 import type { ConfigurationStore } from "../config/store.ts";
@@ -139,7 +140,7 @@ export class RouterCoordinator {
       context.tasks = list.filter(task => mentionsTask(input.text, task)).slice(0, 12);
     }
     const clarificationReply = hasAttachments ? undefined : await this.matchClarification(input.routeId, input.text);
-    if (clarificationReply && context.reviewGuard) return REVIEW_CLARIFY;
+    if (clarificationReply && context.focusedReview && !input.text.trim().startsWith("#")) return REVIEW_CLARIFY;
     if (clarificationReply) {
       const replyKey = RouterTurnStore.keyFor(input.routeId, input.messageId);
       const attempt = await store.recordAttempt({
@@ -203,26 +204,33 @@ export class RouterCoordinator {
       await this.finish(key, "failed", undefined, reply, input.text, "failed");
       return reply;
     }
+    // 用户的短审核指令不能因模型误判而成为普通工作指令.
+    const selector = reviewSelector(input.text);
+    if (plan.kind !== "review" && selector !== undefined && (!selector || /^\d+$/u.test(selector) ||
+        context.reviews?.some(item => item.title === selector))) {
+      const reply = "未确认对应的待审核版本, 本次没有执行. 请核实通知并指定审核标题.";
+      await this.finish(key, "failed", undefined, reply, input.text, "failed", reply);
+      return reply;
+    }
     if (plan.kind === "review") {
       let reply = REVIEW_CLARIFY;
+      let reviewContext: RouterAttemptRecord["reviewContext"];
       if (this.options.reviews) {
         try {
-          reply = await applyReview(this.options.reviews, plan.decision, input.text, context.reviews ?? [], receivedAt, context.focusedReview);
+          reply = await applyReview(this.options.reviews, plan.decision, input.text, context.reviews ?? [],
+            receivedAt, context.focusedReview, row => this.discussReview(row, input.text, key, turnId),
+            ({ reviewId, version }) => { reviewContext = { reviewId, version }; });
         } catch {
-          reply = "审核结果未确认, 请查询审核状态. 未转交其他会话, 不自动重试.";
+          reply = plan.decision.decision === "discuss"
+            ? "未能确认来源会话的答复, 本轮未认领审核, 不自动重试."
+            : "审核结果未确认, 请查询审核状态. 未转交其他会话, 不自动重试.";
         }
       }
-      await this.finish(key, "delivered", undefined, undefined, input.text, "meta", reply);
+      await this.finish(key, "delivered", undefined, undefined, input.text, "meta", reply, reviewContext);
       return reply;
     }
     if (plan.kind === "task") {
       const { taskId, additionalInstructions } = plan.decision;
-      const explicitRerun = /^(?:请|帮我|请帮我)?(?:重新生成|重新运行|重新执行|重跑|再跑)/u.test(input.text.trim());
-      if (context.reviewGuard && !explicitRerun) {
-        const notice = "有待审核内容. 若要独立运行新任务, 请用 /task run <任务ID> [本次要求]. 未执行.";
-        await this.finish(key, "delivered", undefined, undefined, input.text, "meta", notice);
-        return notice;
-      }
       const valid = context.tasks?.some(t => t.taskId === taskId) &&
         (!additionalInstructions || input.text.includes(additionalInstructions));
       const reply = valid && this.options.independentTasks
@@ -232,24 +240,48 @@ export class RouterCoordinator {
       await this.finish(key, "delivered", undefined, undefined, input.text, "meta", result);
       return result;
     }
-    if (context.reviewGuard && plan.kind !== "meta") {
+    let forwardOriginal = plan.kind === "dispatch" && plan.decision.independent;
+    if (context.focusedReview && plan.kind !== "meta" && plan.kind !== "ask") {
       const decision = plan.kind === "none" ? undefined : plan.decision;
       const target = decision && "sessionId" in decision && decision.sessionId
         ? (await this.options.registry.readSnapshot()).sessions[decision.sessionId] : undefined;
       const newSession = decision?.kind === "create" && /^(?:请|帮我)?(?:创建|新建|开)(?:一个|个)?(?:前台|后台)?会话/u.test(input.text.trim());
-      if (!newSession && !explicitWork(input.text, target)) {
-        if (context.unshownReviews && !context.reviews?.length) {
-          const notice = "有待审核记录, 但无法核实通知版本. 请由来源会话重新通知, 或明确指定工作会话. 未转交业务.";
-          await this.finish(key, "failed", undefined, "缺少审核送达记录", input.text, "failed", notice);
-          return notice;
-        }
-        const reply = decision?.kind === "ask" && !decision.message ? decision.question : REVIEW_CLARIFY;
-        await this.finish(key, "failed", undefined, "待审核回复需确认", input.text, "failed", reply);
-        return reply;
+      // 独立工作只传原话. 已点名的转述按用户指定目标处理, 不能把审核稿里的会话名当作授权.
+      const independent = decision?.kind === "dispatch" && !hasAttachments && target &&
+        (decision.independent || (target.name && target.name.length >= 2 && input.text.includes(target.name))) &&
+        !context.reviews?.some(r => input.text.includes(r.title) || r.source === formatSession(target));
+      const addressed = explicitWork(input.text, target);
+      if (independent && !addressed) forwardOriginal = true;
+      if (!newSession && !independent && !addressed) {
+        await this.finish(key, "failed", undefined, "待审核回复需确认", input.text, "failed", REVIEW_CLARIFY);
+        return REVIEW_CLARIFY;
       }
+    }
+    // 澄清可以保留候选目标, 但不能用后续的选择把审核原话改写成新指令.
+    if (context.focusedReview && plan.kind === "ask" && plan.decision.message) {
+      plan = { ...plan, decision: { ...plan.decision, message: input.text } };
+    }
+    if (plan.kind === "dispatch" && forwardOriginal) {
+      plan = { ...plan, decision: { ...plan.decision, message: input.text } };
     }
     const result = await this.applyPlan(input, key, turnId, plan);
     return plan.notice ? plan.notice + "\n" + result : result;
+  }
+
+  /** 不认领审核或切换默认目标, 只将本轮问题交给实际来源. */
+  private async discussReview(row: ReviewRecord, text: string, key: string, turnId: string): Promise<string> {
+    const snapshot = await this.options.registry.readSnapshot();
+    const target = snapshot.sessions[row.sourceSessionId];
+    if (!target || target.sessionId === snapshot.router.routerSessionId) throw new Error("审核来源不可用.");
+    const label = formatSession(target);
+    await this.setAttemptTarget(key, target.sessionId, label, turnId);
+    const message = [
+      "[HUB_REVIEW_DISCUSSION]",
+      "这是待审核内容的讨论, 不是批准、提交或改稿续接. 只读核实并直接回答, 不改审核状态、不执行外部动作、不另发通知.",
+      "关联版本: " + JSON.stringify({ reviewId: row.reviewId, version: row.version }),
+      "微信用户原话:\n" + text,
+    ].join("\n\n");
+    return this.deliverOnce(target, message, label, undefined, row);
   }
 
   /** 按路由决策原样发送最终正文, 不拼接原始请求或再次解析命令. */
@@ -595,6 +627,7 @@ export class RouterCoordinator {
     const sessions = visible.length ? (await this.options.registry.readSnapshot()).sessions : {};
     const reviews = visible.map((row, index) => ({
       reviewId: row.reviewId, version: row.version, title: previewContent(row.title, 64),
+      index: row.number, confirmSubmit: !!row.confirmSubmit,
       subject: previewContent(row.subject ?? "", 48),
       source: sessions[row.sourceSessionId] ? formatSession(sessions[row.sourceSessionId]) : undefined,
       ...(index === 0 ? { content: previewContent(row.content), summary: previewContent(row.summary ?? "", 120) } : {}),
@@ -602,9 +635,15 @@ export class RouterCoordinator {
     const events = (state.events ?? []).filter(e => e.routeId === routeId && e.messageId !== messageId &&
       Date.parse(e.at) <= Date.parse(receivedAt)).slice(-Math.min(10, recentTurns * 2)).reverse();
     const latest = events.find(e => e.kind !== "user");
-    const focusedReview = latest?.review?.reviewId ?? (latest?.kind === "reply"
-      ? reviews.find(r => r.title && latest.text.includes(r.title) && /审核|修改意见|新版本/u.test(latest.text))?.reviewId
-      : undefined);
+    // 续接可能先发下阶段通知, 再返回上阶段回执. 只沿同一审核链追踪, 不靠回复正文猜测.
+    const ref = latest?.review ?? latest?.reviewContext;
+    let focusedReview = ref && visible.find(r => r.reviewId === ref.reviewId && r.version === ref.version)?.reviewId;
+    if (!focusedReview && latest?.reviewContext && ref) {
+      const previous = events.find(e => e.kind !== "user" && e !== latest)?.review;
+      const next = visible.find(r => r.reviewId === previous?.reviewId && r.version === previous.version);
+      if (next && ((next.parent?.reviewId === ref.reviewId && next.parent.version === ref.version) ||
+          (next.reviewId === ref.reviewId && next.version === ref.version + 1))) focusedReview = next.reviewId;
+    }
     const timeline = events.map(e => {
         const linked = reviews.find(r => r.reviewId === e.review?.reviewId && r.version === e.review?.version);
         const role = { user: "微信用户", reply: "微信回复", notice: "主动通知", review: "审核通知" }[e.kind];
@@ -612,7 +651,8 @@ export class RouterCoordinator {
           source: linked?.source ?? e.source });
       });
     return {
-      timeline, reviews, focusedReview, reviewGuard: pending.length > 0, unshownReviews: pending.length > reviews.length,
+      timeline, reviews, focusedReview,
+      unshownReviews: pending.length > reviews.length,
       summaries: state.summaries.filter(entry => entry.routeId === routeId).slice(-recentTurns),
       defaultTarget: current && formatSession(current),
       clarification: state.clarification?.routeId === routeId && !isClarificationExpired(state.clarification)
@@ -686,7 +726,8 @@ export class RouterCoordinator {
    * @param label 目标标签。
    * @returns 最终回复。
    */
-  private async deliverOnce(session: SessionIndexRecord, text: string, label: string, attachments?: RouterCoordinateInput["attachments"]): Promise<string> {
+  private async deliverOnce(session: SessionIndexRecord, text: string, label: string,
+    attachments?: RouterCoordinateInput["attachments"], discussion?: ReviewRecord): Promise<string> {
     return this.withLock(`target:${session.sessionId}`, async () => {
       let owner = await this.options.workerManager.getAvailableOwner?.(session.sessionId);
       if (!owner) {
@@ -698,6 +739,11 @@ export class RouterCoordinator {
       }
       if (!owner || owner.state === "running") {
         throw new RouterPromptError("目标会话忙碌或已离线, 本轮未派发, 不会自动重投。");
+      }
+      if (discussion) {
+        const current = await this.options.reviews?.get(discussion.reviewId);
+        if (!current || current.status !== "pending" || current.decision || current.version !== discussion.version ||
+            current.sourceSessionId !== session.sessionId) throw new Error("待审版本已变化.");
       }
       const instanceId = owner.instanceId;
       const dispatch = (prompt: string, media?: import("../gateway/inbound-images.ts").PromptMedia) =>
@@ -925,6 +971,7 @@ export class RouterCoordinator {
     originalMessage: string,
     summaryStatus: RouterSummaryStatus,
     reply?: string,
+    reviewContext?: RouterAttemptRecord["reviewContext"],
   ): Promise<void> {
     const now = new Date().toISOString();
     await this.options.store.update((snapshot) => {
@@ -933,6 +980,7 @@ export class RouterCoordinator {
         return;
       }
       record.status = status;
+      if (reviewContext) record.reviewContext = reviewContext;
       record.updatedAt = now;
       if (targetLabel) {
         record.targetLabel = targetLabel;

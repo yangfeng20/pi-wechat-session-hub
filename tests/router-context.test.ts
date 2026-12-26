@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { registerHubTools } from "../src/commands/hub-tools.ts";
 import {
   buildRouterContextMessages,
   buildRouterContextText,
@@ -11,6 +12,24 @@ import {
   type RouterContextMessage,
 } from "../src/router/router-context.ts";
 import { MAX_ROUTER_SUMMARIES, type RouterContextState } from "../src/router/router-turn-store.ts";
+
+test("讨论限制实际工具调用, 结束后恢复普通工作权限", async () => {
+  const hooks = new Map<string, (event: unknown) => Promise<{ block?: boolean; tools?: unknown[] } | undefined>>();
+  registerHubTools({
+    registerTool: () => undefined,
+    on: (name: string, callback: Parameters<typeof hooks.set>[1]) => hooks.set(name, callback),
+  } as never);
+  await hooks.get("before_agent_start")!({ prompt: "[HUB_REVIEW_DISCUSSION]\n\n原话" });
+  const call = hooks.get("tool_call")!;
+  for (const toolName of ["review_decide", "review_update", "wx_notify", "bash", "write", "codemode"]) {
+    assert.equal((await call({ toolName }))?.block, true);
+  }
+  assert.equal(await call({ toolName: "review_get" }), undefined);
+  const payload = { tools: [{ name: "read" }, { function: { name: "review_decide" } }] };
+  assert.deepEqual((await hooks.get("before_provider_request")!({ payload }))?.tools, [{ name: "read" }]);
+  await hooks.get("agent_settled")!({});
+  assert.equal(await call({ toolName: "write" }), undefined);
+});
 
 function user(text: string): RouterContextMessage {
   return { role: "user", content: text };

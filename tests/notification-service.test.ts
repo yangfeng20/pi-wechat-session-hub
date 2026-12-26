@@ -28,6 +28,7 @@ async function createTemporaryDirectory(): Promise<string> {
  */
 function createFakeConfigStore(overflowPolicy: "queue" | "drop" = "queue") {
   const config = {
+    wechat: { authorizedUserId: "wx-user-1" },
     notification: { overflowPolicy },
   } as unknown as ManagerConfiguration;
   return { load: async () => ({ config }) };
@@ -90,6 +91,34 @@ test("ContextTokenStore 拒绝非普通文件和损坏 JSON", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("图片要求授权账号、新鲜上下文、本机有效文件, 失败不入队", async t => {
+  const directory = await createTemporaryDirectory();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new ContextTokenStore(directory);
+  const path = join(directory, "preview.png");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  let count = 0;
+  const api = { sendImage: async (id: string, token: string, bytes: Buffer) => {
+    assert.deepEqual([id, token, bytes], ["wx-user-1", "live", png]);
+    count++;
+    return "receipt";
+  } };
+  const service = new NotificationService(api as never, store, createFakeConfigStore());
+  await assert.rejects(service.sendImage(path), /刷新/);
+  await store.record({ recipientId: "other", contextToken: "wrong" });
+  await assert.rejects(service.sendImage(path), /刷新/);
+  await store.record({ recipientId: "wx-user-1", contextToken: "live" });
+  await assert.rejects(service.sendImage("https://example.org/file.png"));
+  await writeFile(path, "not a png");
+  await assert.rejects(service.sendImage(path));
+  await writeFile(path, png);
+  const receipt = await service.sendImage(path);
+  assert.equal(receipt.messageId, "receipt");
+  assert.equal(receipt.sha256.length, 64);
+  assert.equal(count, 1);
+  assert.equal(service.backlogCount, 0);
 });
 
 test("通知在 token 新鲜时直接发送, 正文带勿回复提示", async () => {
@@ -177,9 +206,12 @@ test("审核通知仅在发送成功后记录, 重启补发保留版本, 失败�
     const first = new NotificationService(createFakeApi() as never, store, createFakeConfigStore(), file, observe);
     assert.equal((await first.notifyInteractive({ text: "第三版", review })).kind, "queued");
     assert.equal(events.length, 0);
-    const second = new NotificationService(createFakeApi() as never, store, createFakeConfigStore(), file, observe);
+    const replays: unknown[] = [];
+    const second = new NotificationService(createFakeApi() as never, store, createFakeConfigStore(), file, observe,
+      async (ref, full) => { replays.push({ ref, full }); });
     await second.restoreBacklog();
     await second.renew({ recipientId: "wx", contextToken: "local" });
+    assert.deepEqual(replays, [{ ref: review, full: true }]);
     assert.deepEqual(events, [{ route: "wx", text: "第三版", kind: "notice", review }]);
     const failed = new NotificationService(createFakeApi({ failNext: 1 }) as never, store, createFakeConfigStore(), file, observe);
     assert.equal((await failed.notifyInteractive({ text: "第四版", review: { ...review, version: 4 } })).kind, "failed");

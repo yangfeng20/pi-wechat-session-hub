@@ -490,17 +490,23 @@ export class GatewayCommandRouter {
         const permitted = await Promise.all(pending.map(row => this.history!.permits(routeId, row, receivedAt)));
         if (permitted.includes(false)) return "无法唯一确认本入口的待审核版本, 请指定审核标题. 未执行.";
       }
-      return `${formatPendingReviews(pending)}\n\n请补充标题或序号以明确目标; 未明确时不会执行审核, 也不会转交业务。`;
+      return `${formatPendingReviews(pending)}\n\n请补充标题或审核编号以明确目标; 未明确时不会执行审核, 也不会转交业务。`;
     }
     try {
       if (this.history && !await this.history.permits(routeId, target, receivedAt)) {
         return "无法核实本次审核通知已送达, 请由来源会话重新发送待审版本. 本次未执行.";
+      }
+      const explicitSubmit = /^确认提交(?:\s|$)/u.test(text.trim());
+      if (decision.decision === "approve" && !!target.confirmSubmit !== explicitSubmit) {
+        return target.confirmSubmit ? "此阶段需明确回复确认提交, 未执行." : "本审核不是提交确认, 未执行.";
       }
       const { record: updated, claimed } = await this.reviewService.decideOnce(
         target.reviewId,
         decision.decision,
         decision.feedback,
         target.version,
+        explicitSubmit,
+        text,
       );
       if (!claimed) {
         return "该审核已处理或版本已变化, 本次不会重复决定。";
@@ -509,7 +515,7 @@ export class GatewayCommandRouter {
         return `审核「${updated.title}」已记录, 但来源续接未完成: ${updated.failureMessage}`;
       }
       return decision.decision === "approve"
-        ? `已通过「${updated.title}」v${updated.version}。${updated.status === "completed" ? "来源会话已回复。" : ""}`
+        ? `已通过「${updated.title}」v${updated.version}。${updated.status === "continued" ? "来源会话已回复, 业务结果以实际回执为准。" : ""}`
         : decision.decision === "request_changes"
           ? `已记录「${updated.title}」的修改意见, 等待生成新版本。`
           : `已${decision.decision === "cancel" ? "取消" : "拒绝"}「${updated.title}」。`;
@@ -1250,6 +1256,13 @@ export class GatewayCommandRouter {
       if (!this.routerCoordinator || !messageId) return "缺少路由协调器或消息标识, 未投递消息。";
       return this.routerCoordinator.coordinate({ routeId, messageId, text, receivedAt, attachments });
     }
+    // 只有直连模式在入口解析固定回复. 智能模式使用原文和本轮可见上下文.
+    if (!attachments?.length) {
+      const review = await this.handleReviewInbound(routeId, receivedAt ?? new Date().toISOString(), text);
+      if (review !== undefined) return review;
+      const task = await this.independentTasks?.inbound(text, routeId, messageId ?? "", receivedAt ?? "");
+      if (task !== undefined) return task;
+    }
     if (!binding) {
       return "当前没有活动会话。请先使用 /new --project <alias> 创建后台会话, 再用 /resume <索引> 切换。";
     }
@@ -1420,10 +1433,6 @@ export class GatewayCommandRouter {
         this.reviewService && matchReview(await this.reviewService.listPending(), item.text))) {
       return "带附件的消息不能作为审核决定. 请单独发送文字审核回复, 附件未投递.";
     }
-    const reviewReply = item.attachments?.length ? undefined : await this.handleReviewInbound(routeId, item.receivedAt, item.text);
-    if (reviewReply !== undefined) {
-      return reviewReply;
-    }
     let command;
     try {
       command = parseInboundCommand(item);
@@ -1453,7 +1462,7 @@ export class GatewayCommandRouter {
     attachments?: IlinkAttachment[],
   ): Promise<string> {
     try {
-      if ((command.kind === "task" || command.kind === "prompt") && !attachments?.length) {
+      if (command.kind === "task" && !attachments?.length) {
         const result = await this.independentTasks?.inbound(command.text, routeId, messageId ?? "", receivedAt ?? "");
         if (result !== undefined) return result;
       }

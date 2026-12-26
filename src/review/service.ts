@@ -37,10 +37,13 @@ export class ReviewService {
     content: string;
     sourceSessionId: string;
     continuation: ReviewRecord["continuation"];
+    confirmSubmit?: boolean;
+    parent?: ReviewRecord["parent"];
+    imagePath?: string;
   }): Promise<ReviewRecord> {
-    const record = await this.store.create(input);
-    await this.sendReviewNotification(record);
-    return record;
+    const { imagePath, ...data } = input;
+    const record = await this.store.create(data, !!imagePath);
+    return this.publish(record, imagePath);
   }
 
   /**
@@ -51,20 +54,51 @@ export class ReviewService {
    * @param summary 新摘要。
    * @returns 新版本记录。
    */
-  async update(reviewId: string, content: string, summary?: string): Promise<ReviewRecord> {
-    const record = await this.store.updateRecord(reviewId, (current) => ({
-      ...current,
-      content,
-      ...(summary === undefined ? {} : { summary }),
-      version: current.version + 1,
-      status: "pending",
-      decision: undefined,
-      feedback: undefined,
-      failureMessage: undefined,
-      decidedAt: undefined,
-    }));
-    await this.sendReviewNotification(record);
-    return record;
+  async update(reviewId: string, content: string, summary?: string, imagePath?: string, session?: string): Promise<ReviewRecord> {
+    const record = await this.store.updateRecord(reviewId, (current) => {
+      if (current.sourceSessionId !== session || (current.image && !imagePath) ||
+          !(current.status === "pending" || current.status === "queued" ||
+            (current.decision === "request_changes" && ["revision_requested", "executing"].includes(current.status))) ||
+          (current.decision && current.decision !== "request_changes")) {
+        throw new ReviewStoreError("review_stale", "审核不可更新, 或需来源会话提供新版图片.");
+      }
+      return {
+        ...current,
+        content,
+        ...(summary === undefined ? {} : { summary }),
+        version: current.version + 1,
+        status: imagePath ? "sending_image" : "notifying",
+        image: undefined,
+        decision: undefined,
+        feedback: undefined,
+        failureMessage: undefined,
+        decidedAt: undefined,
+      };
+    });
+    return this.publish(record, imagePath);
+  }
+
+  /** 未送达的版本不接受决定. 只有文字通知允许等待积压补发. */
+  private async publish(record: ReviewRecord, imagePath?: string): Promise<ReviewRecord> {
+    try {
+      const image = imagePath ? await this.notifications.sendImage(imagePath) : undefined;
+      const delivery = await this.sendReviewNotification({ ...record, image });
+      if (delivery.kind !== "sent" && (image || delivery.kind !== "queued")) {
+        throw new Error("审核通知发送未确认, 禁止审批.");
+      }
+      return await this.store.updateRecord(record.reviewId, current => {
+        if (current.version !== record.version || current.status !== record.status) {
+          throw new ReviewStoreError("review_stale", "审核版本已变化.");
+        }
+        return { ...current, status: delivery.kind === "sent" ? "pending" : "queued", ...(image ? { image } : {}) };
+      });
+    } catch (error) {
+      await this.store.updateRecord(record.reviewId, current => {
+        if (current.version !== record.version || current.status !== record.status) throw error;
+        return { ...current, status: "failed", failureMessage: "审核通知未确认, 禁止审批." };
+      });
+      throw error;
+    }
   }
 
   /**
@@ -90,7 +124,7 @@ export class ReviewService {
   async listPending(): Promise<ReviewRecord[]> {
     const snapshot = await this.store.read();
     return Object.values(snapshot.records)
-      .filter((record) => record.status === "pending" || record.status === "revision_requested")
+      .filter(record => record.status === "pending" && !record.decision && !record.decidedAt)
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
@@ -105,7 +139,7 @@ export class ReviewService {
       const snapshot = await this.store.read();
       return Object.values(snapshot.records).some((record) =>
         record.sourceSessionId === sessionId &&
-        (record.status === "approved" || record.status === "revision_requested" || record.status === "executing"),
+        (record.status === "executing" || (record.status === "approved" && !!record.continuation.onApprovePrompt)),
       );
     } catch {
       return true;
@@ -127,8 +161,8 @@ export class ReviewService {
   async decide(
     reviewId: string,
     decision: "approve" | "request_changes" | "cancel" | "reject",
-    feedback?: string,
-    expectedVersion?: number,
+    feedback: string | undefined,
+    expectedVersion: number,
   ): Promise<ReviewRecord> {
     return (await this.decideOnce(reviewId, decision, feedback, expectedVersion)).record;
   }
@@ -146,13 +180,16 @@ export class ReviewService {
     reviewId: string,
     decision: "approve" | "request_changes" | "cancel" | "reject",
     feedback: string | undefined,
-    expectedVersion: number | undefined,
+    expectedVersion: number,
+    explicitSubmit = false,
+    originalText?: string,
   ): Promise<{ record: ReviewRecord; claimed: boolean }> {
     let claimed: ReviewRecord;
     try {
       claimed = await this.store.updateRecord(reviewId, (record) => {
         if (
-          (record.status !== "pending" && record.status !== "revision_requested") ||
+          record.status !== "pending" ||
+          (decision === "approve" && !!record.confirmSubmit !== explicitSubmit) ||
           record.decision ||
           record.decidedAt
         ) {
@@ -161,7 +198,7 @@ export class ReviewService {
             `审核 ${reviewId} 已存在决定或状态为 ${record.status}, 不会重复执行。`,
           );
         }
-        if (expectedVersion !== undefined && record.version !== expectedVersion) {
+        if (record.version !== expectedVersion) {
           throw new ReviewStoreError(
             "review_stale",
             `审核 ${reviewId} 版本已变化(当前 v${record.version}), 请按最新版本重新决定。`,
@@ -194,68 +231,19 @@ export class ReviewService {
       : decision === "request_changes"
         ? claimed.continuation.onChangesRequestedPrompt
         : undefined;
-    if (prompt) {
-      const failure = await this.dispatchContinuation(claimed, prompt, feedback, decision === "approve");
-      if (failure) {
-        return { record: await this.get(reviewId), claimed: true };
-      }
-    }
+    if (prompt) await this.dispatchContinuation(claimed, prompt, originalText);
     return { record: await this.get(reviewId), claimed: true };
   }
 
-  /**
-   * 标记审核通过后的继续动作开始执行。
-   *
-   * @param reviewId 审核 ID。
-   * @returns 更新后的记录。
-   */
-  async markExecuting(reviewId: string): Promise<ReviewRecord> {
-    return this.store.updateRecord(reviewId, (record) => ({ ...record, status: "executing" }));
-  }
-
-  /**
-   * 标记审核后的继续动作成功。
-   *
-   * @param reviewId 审核 ID。
-   * @returns 更新后的记录。
-   */
-  async complete(reviewId: string): Promise<ReviewRecord> {
-    return this.store.updateRecord(reviewId, (record) => ({ ...record, status: "completed" }));
-  }
-
-  /**
-   * 标记审核后的继续动作失败。
-   *
-   * @param reviewId 审核 ID。
-   * @param message 失败原因。
-   * @returns 更新后的记录。
-   */
-  async fail(reviewId: string, message: string): Promise<ReviewRecord> {
-    return this.store.updateRecord(reviewId, (record) => ({
-      ...record,
-      status: "failed",
-      failureMessage: message,
-    }));
-  }
-
-  /**
-   * 将审核结果交回来源 Pi session。
-   *
-   * 失败只落一条脱敏说明并结束, 不抛出、不重投、不自动恢复副作用。
-   *
-   * @param record 审核记录。
-   * @param prompt 继续提示词。
-   * @param feedback 可选修改意见。
-   * @param completeAfter 通过动作完成后是否标记 completed。
-   * @returns 脱敏失败原因; 成功时返回 undefined。
-   */
-  private async dispatchContinuation(
-    record: ReviewRecord,
-    prompt: string,
-    feedback: string | undefined,
-    completeAfter: boolean,
-  ): Promise<string | undefined> {
-    await this.markExecuting(record.reviewId);
+  /** 只记录来源续接结果, 不从模型的文字回复推断外部动作成功. */
+  private async dispatchContinuation(record: ReviewRecord, prompt: string, originalText?: string): Promise<void> {
+    await this.store.updateRecord(record.reviewId, current => {
+      if (current.version !== record.version || current.status !== record.status || current.decision !== record.decision) {
+        throw new ReviewStoreError("review_stale", "续接版本已变化.");
+      }
+      return { ...current, status: "executing" };
+    });
+    let failureMessage: string | undefined;
     try {
       await this.workerManager.resume(record.sourceSessionId);
       const message = [
@@ -263,30 +251,22 @@ export class ReviewService {
         `审核记录 ID: ${record.reviewId}`,
         `当前版本: ${record.version}`,
         `当前内容:\n${record.content}`,
-        ...(feedback ? [`用户意见:\n${feedback}`] : []),
+        ...(originalText ? [`微信用户原话:\n${originalText}`] : record.feedback ? [`用户意见:\n${record.feedback}`] : []),
       ].join("\n\n");
       if (this.continueSession) {
         await this.continueSession(record.sourceSessionId, message);
       } else {
         await this.workerManager.prompt(record.sourceSessionId, message);
       }
-      if (completeAfter) {
-        await this.complete(record.reviewId);
-      } else {
-        const latest = await this.get(record.reviewId);
-        if (latest.status === "executing") {
-          await this.store.updateRecord(record.reviewId, (current) => ({
-            ...current,
-            status: "pending",
-          }));
-        }
-      }
-      return undefined;
     } catch (error) {
-      const reason = describeReviewFailure(error);
-      await this.fail(record.reviewId, reason);
-      return reason;
+      failureMessage = describeReviewFailure(error);
     }
+    await this.store.updateRecord(record.reviewId, current => {
+      // 改稿可能在本轮发布了新版本, 迟到的成功或失败均不能覆盖它.
+      if (current.version !== record.version || current.status !== "executing") return current;
+      if (failureMessage) return { ...current, status: "failed", failureMessage };
+      return { ...current, status: record.decision === "approve" ? "continued" : "revision_requested" };
+    });
   }
 
   /**
@@ -295,21 +275,22 @@ export class ReviewService {
    * @param record 审核记录。
    * @returns 通知发送完成。
    */
-  private async sendReviewNotification(record: ReviewRecord): Promise<void> {
+  private async sendReviewNotification(record: ReviewRecord) {
     const lines = [
       `**${record.title}**${record.subject ? ` · ${record.subject}` : ""}`,
+      ...(record.image ? ["请一并核对上一条图片."] : []),
       record.summary ?? "请审核以下内容。",
       record.content,
       "",
-      "回复：`通过`、`修改: <意见>`、`取消`。",
-      `审核版本：v${record.version}`,
+      record.confirmSubmit ? "回复: `确认提交`、`修改: <意见>`、`取消`." : "回复：`通过`、`修改: <意见>`、`取消`。",
+      `审核编号: ${record.number} · v${record.version}`,
     ];
-    await this.notifications.notifyInteractive({
+    return this.notifications.notifyInteractive({
       title: `${record.title}待审核`,
       text: lines.join("\n\n"),
       source: `review:${record.category}`,
       review: { reviewId: record.reviewId, version: record.version },
-    });
+    }, !!record.image);
   }
 }
 
@@ -325,8 +306,8 @@ export function formatPendingReviews(records: ReviewRecord[]): string {
   }
   return [
     `当前有 ${records.length} 条待审核内容：`,
-    ...records.map((record, index) =>
-      `${index + 1}. ${record.title}${record.subject ? ` · ${record.subject}` : ""} · v${record.version}`,
+    ...records.map(record =>
+      `[${record.number ?? "按标题"}] ${record.title}${record.subject ? ` · ${record.subject}` : ""} · v${record.version}`,
     ),
   ].join("\n");
 }
@@ -342,14 +323,16 @@ export function matchReview(records: ReviewRecord[], text: string): ReviewRecord
   const selector = reviewSelector(text);
   if (selector === undefined) return undefined;
   if (!selector) return records.length === 1 ? records[0] : undefined;
-  if (/^[1-9]\d*$/.test(selector)) return records[Number(selector) - 1];
+  if (/^[1-9]\d*$/.test(selector)) return records.find(record => record.number === Number(selector));
   const matches = records.filter((record) => record.title.trim().toLowerCase() === selector.toLowerCase());
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-/** 只把独立动作、完整标题或序号当作审核指令. 修改意见须以冒号分隔. */
+/** 只把独立动作、完整标题或版本编号当作审核指令. 修改意见须以冒号分隔. */
 export function reviewSelector(text: string): string | undefined {
   const input = text.trim();
+  const submit = input.match(/^确认提交(?:\s+([^\n]+))?$/u);
+  if (submit) return submit[1]?.trim() ?? "";
   const change = input.match(/^(?:修改|调整|补充)\s*([^:：\n]*)[:：]\s*\S/u);
   if (change) return change[1].trim();
   return input.match(/^(?:通过|批准|取消|放弃|拒绝)([^\n]*)$/u)?.[1].trim();
@@ -379,7 +362,7 @@ export function parseReviewDecision(text: string): {
   feedback?: string;
 } | undefined {
   const normalized = text.trim();
-  if (/^(通过|批准)(?:\s|$)/i.test(normalized)) return { decision: "approve" };
+  if (/^(通过|批准|确认提交)(?:\s|$)/i.test(normalized)) return { decision: "approve" };
   if (/^(取消|放弃)(?:\s|$)/i.test(normalized)) return { decision: "cancel" };
   if (/^(拒绝)(?:\s|$)/i.test(normalized)) return { decision: "reject" };
   const match = normalized.match(/^(?:修改|调整|补充)[^:：\n]*[:：]\s*([\s\S]+)$/u);

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import type { IlinkGetUpdatesResponse } from "../channel-types.ts";
 
 /**
@@ -274,6 +274,44 @@ export class IlinkApiClient {
     return { clientId };
   }
 
+  /** 只向微信 CDN 上传密文, 图片和文字分开投递, 不重试结果未知的发送. */
+  async sendImage(recipientId: string, contextToken: string, bytes: Buffer): Promise<string> {
+    if (!recipientId.trim() || !contextToken.trim()) throw new Error("缺少微信图片上下文.");
+    const key = randomBytes(16);
+    const cipher = createCipheriv("aes-128-ecb", key, null);
+    const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()]);
+    const filekey = randomBytes(16).toString("hex");
+    const base_info = { channel_version: this.channelVersion };
+    type Reply = { ret?: number; errcode?: number; upload_full_url?: string; upload_param?: string; message_id?: string | number };
+    const ticket = await this.post<Reply>("getuploadurl", {
+      base_info, filekey, media_type: 1, to_user_id: recipientId, rawsize: bytes.length,
+      rawfilemd5: createHash("md5").update(bytes).digest("hex"), filesize: encrypted.length,
+      no_need_thumb: true, aeskey: key.toString("hex"),
+    }, this.apiTimeoutMs);
+    this.assertApiSuccess(ticket.ret, ticket.errcode, undefined);
+    const cdn = "https://novac2c.cdn.weixin.qq.com/c2c/upload";
+    if (!ticket.upload_full_url && !ticket.upload_param) throw new Error("未获得微信图片上传地址.");
+    const target = new URL(ticket.upload_full_url ||
+      cdn + "?encrypted_query_param=" + encodeURIComponent(ticket.upload_param!) + "&filekey=" + filekey);
+    if (target.origin !== new URL(cdn).origin || target.username || target.password) throw new Error("微信图片上传地址异常.");
+    const upload = await this.fetcher(target.href, {
+      method: "POST", body: new Uint8Array(encrypted), headers: { "Content-Type": "application/octet-stream" },
+      signal: AbortSignal.timeout(30000), redirect: "error",
+    });
+    const query = upload.headers.get("x-encrypted-param");
+    await upload.body?.cancel();
+    if (!upload.ok || !query) throw new Error("微信图片上传失败.");
+    const media = { encrypt_query_param: query, aes_key: Buffer.from(key.toString("hex")).toString("base64"), encrypt_type: 1 };
+    const result = await this.post<Reply>("sendmessage", { base_info, msg: {
+      from_user_id: "", to_user_id: recipientId, client_id: randomUUID(), message_type: 2, message_state: 2,
+      context_token: contextToken, item_list: [{ type: 2, image_item: { media, mid_size: encrypted.length } }],
+    } }, this.apiTimeoutMs);
+    this.assertApiSuccess(result.ret, result.errcode, undefined);
+    if (typeof result.message_id === "number" && result.message_id > 0) return String(result.message_id);
+    if (typeof result.message_id !== "string" || !result.message_id.trim()) throw new Error("微信图片未确认送达.");
+    return result.message_id;
+  }
+
   /**
    * 发送一个 iLink POST 请求并校验 JSON 响应。
    *
@@ -302,6 +340,7 @@ export class IlinkApiClient {
     try {
       const response = await this.fetcher(`${this.baseUrl}/ilink/bot/${endpoint}`, {
         method: "POST",
+        redirect: "error",
         headers: {
           "Content-Type": "application/json",
           AuthorizationType: "ilink_bot_token",
