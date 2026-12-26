@@ -528,8 +528,8 @@ test("M3 A成功→B成功→B后续404恢复A且不反弹, 未确认B后切C失
   assert.equal((await chain.store.get("router"))?.current?.id, "deepseek-chat");
 });
 
-test("用实际 HY4 标识筛选免费候选, 直接回复序号仍指向日报会话", async (t) => {
-  const available = ["opencode-zen-free/hy4-flash-free", "workbuddy-ai/hy4flash-free", "other/hy4-flash"].map(id => ({ provider: "magpie", id }));
+test("用两种 HY4 标识格式筛选免费候选, 直接回复序号仍指向日报会话", async (t) => {
+  const available = ["catalog-a/hy4-flash-free", "catalog-b/hy4flash-free", "other/hy4-flash"].map(id => ({ provider: "example", id }));
   const env = await createEnvironment(t, { available });
   const list = await env.smartRouter.promptRouterTurn("日报会话换成免费的混元");
   assert.match(list, /匹配到 2 个模型/);

@@ -4,6 +4,23 @@
 
 ## [未发布]
 
+## [0.3.0] - 2026-12-26
+
+### 新功能
+
+- 智能路由支持在微信里追问待审内容, 将问题原文交回来源会话. 讨论不算批准, 切换到其他工作不必先结束审核.
+- 工作会话可以主动发送微信原生图片. 审核支持附图和分阶段确认, 可要求用户单独回复 `确认提交`.
+- 独立任务支持自然语言触发和仅对本次生效的附加要求. `/task list` 改为表格, `/help` 可按主题查看示例.
+- 智能路由与独立任务支持配置备用模型. 减少前台重载时的重复配置写入, 注册暂时失败后自动重连.
+
+### 升级注意事项
+
+- **审核编号不再是列表位置.** 修改后会分配新编号, 请按最新通知回复. 旧版无编号的审核请用完整标题, 同名或缺少送达记录时请来源会话发布新版.
+- 只有来源会话可更新审核. 本地调用 `review_decide` 需要提供对应的 `version`. `continued` 只表示来源会话已回复, 不代表外部操作成功. 依赖审核状态的脚本请同步适配.
+- 等待在途任务结束后执行 `pi install npm:pi-wechat-session-hub@0.3.0`. 各前台 Pi 会话执行 `/reload`, 再任选一个会话执行一次 `/wx restart` 和 `/wx status`.
+
+[审核与修改](https://github.com/yangfeng20/pi-wechat-session-hub/blob/v0.3.0/docs/guide/review.md) · [微信图片](https://github.com/yangfeng20/pi-wechat-session-hub/blob/v0.3.0/docs/guide/attachments.md) · [独立任务](https://github.com/yangfeng20/pi-wechat-session-hub/blob/v0.3.0/docs/decisions/independent-tasks.md)
+
 ## [0.2.1] - 2026-12-23
 
 ### 新增与修复
@@ -228,7 +245,11 @@
 - 授权根目录白名单与 fail-closed 命令处理
 - AGPL-3.0 许可证与安装文档
 
-[未发布]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.5...HEAD
+[未发布]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.6...v0.2.0
+[0.1.6]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/yangfeng20/pi-wechat-session-hub/compare/v0.1.2...v0.1.3

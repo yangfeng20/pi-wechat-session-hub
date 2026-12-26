@@ -67,12 +67,12 @@ test("微信口语模型查询读取入口的实际状态, 不请求推理", asy
     status: async (origin: string, target: string) => {
       assert.equal(origin, "router-1");
       assert.equal(target, "router-1");
-      return "magpie/workbuddy-ai/hy4flash-free";
+      return "example/catalog/flash-free";
     },
     hasPending: async () => false,
   } as never);
   for (const text of ["当前路由会话使用的是那个模型？", "当前路由会话使用的是哪个模型？"]) {
-    assert.deepEqual(await service.planRouterTurn(text, "test", text), { kind: "meta", reply: "magpie/workbuddy-ai/hy4flash-free" });
+    assert.deepEqual(await service.planRouterTurn(text, "test", text), { kind: "meta", reply: "example/catalog/flash-free" });
   }
 });
 
